@@ -14,7 +14,7 @@ env/
 .env.*
 
 # Datasets, generated experiment outputs, and visualizations
-hardnet_datasets/
+datasets/
 pair_build/select/
 pair_build/data/
 pair_build/patches/
@@ -22,11 +22,6 @@ pair_build/tiny*/
 pair_build/ysjz*/
 pair_build/*denoised*/
 match_new/outputs*/
-match_new/save/
-match_new/hardnet_inlier_visuals/
-match_new/*/
-!match_new/tests/
-!match_new/tests/**
 val/outputs*/
 val_new/outputs*/
 

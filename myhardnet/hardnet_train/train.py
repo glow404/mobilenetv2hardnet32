@@ -80,6 +80,9 @@ from hardnet_train.validation import (
 )
 
 
+FLOAT_VALIDATION_LOSS_KIND = "hardnet_loss_v1"
+
+
 def load_config(path: str | Path) -> dict[str, Any]:
     """读取 YAML 配置，并记录配置文件绝对路径，方便解析相对路径。"""
     config_path = Path(path).expanduser().resolve()
@@ -692,6 +695,7 @@ def save_checkpoint(
         "global_step": global_step,
         "checkpoint_format_version": 2,
         "training_task": "float_descriptor",
+        "validation_loss_kind": FLOAT_VALIDATION_LOSS_KIND,
         "descriptor_kind": "float",
         "descriptor_metric": "l2",
         "negative_sampling_contract": negative_sampling_contract(resolved_config),
@@ -747,6 +751,11 @@ def load_checkpoint(
     checkpoint = torch.load(checkpoint_path, map_location=device)
     if not isinstance(checkpoint, Mapping):
         raise ValueError(f"Unsupported checkpoint format: {checkpoint_path}")
+    if checkpoint.get("validation_loss_kind") != FLOAT_VALIDATION_LOSS_KIND:
+        raise ValueError(
+            "Checkpoint uses a different validation loss and best-score history. "
+            "Start a new experiment in a new output directory."
+        )
     validate_resume_negative_sampling_contract(checkpoint, config)
     saved_architecture = checkpoint_model_architecture(checkpoint)
     current_architecture = model_architecture(model)
@@ -1132,11 +1141,27 @@ def main() -> None:
     if args.resume_auto and resume_path is None:
         print(f"resume auto skipped: checkpoint not found at {output_dir / 'last.pt'}", flush=True)
     metrics_path = output_dir / "metrics.csv"
-    if metrics_path.exists() and resume_path is None:
-        raise FileExistsError(
-            f"Output directory already contains metrics: {metrics_path}. "
-            "Use a new output directory for a fresh fixed-protocol experiment, or explicitly resume it."
+    resolved_config_path = output_dir / "resolved_config.json"
+    if metrics_path.exists():
+        if resume_path is None:
+            raise FileExistsError(
+                f"Output directory already contains metrics: {metrics_path}. "
+                "Use a new output directory for a fresh fixed-protocol experiment, or explicitly resume it."
+            )
+        previous_config = (
+            json.loads(resolved_config_path.read_text(encoding="utf-8"))
+            if resolved_config_path.is_file()
+            else {}
         )
+        if (
+            not isinstance(previous_config, Mapping)
+            or previous_config.get("validation_loss_kind") != FLOAT_VALIDATION_LOSS_KIND
+        ):
+            raise ValueError(
+                f"Existing metrics use a different or unknown validation loss: {metrics_path}. "
+                "Use a new output directory."
+            )
+    config["validation_loss_kind"] = FLOAT_VALIDATION_LOSS_KIND
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # 训练 batch 随 epoch 改变；验证 batch 在启动时按固定 seed 构建一次并复用。
@@ -1221,6 +1246,20 @@ def main() -> None:
         if optimizer_name(optimizer) == "sgd"
         else f"betas={optim_cfg.get('betas', [0.9, 0.999])} eps={optim_cfg.get('eps', 1e-8)}"
     )
+    start_epoch = 1
+    global_step = 0
+    if resume_path is not None:
+        start_epoch, global_step = load_checkpoint(
+            resume_path,
+            model,
+            optimizer,
+            device,
+            steps_per_epoch,
+            config=config,
+            scaler=scaler,
+        )
+        print(f"resumed from {resume_path} | start_epoch={start_epoch} global_step={global_step}", flush=True)
+
     model_profile, model_report_md, model_report_csv = write_model_structure_report(
         model,
         output_dir,
@@ -1270,22 +1309,9 @@ def main() -> None:
         if resume_path is not None
         else (float("-inf"), float("-inf"), 0)
     )
-    start_epoch = 1
-    global_step = 0
-    if resume_path is not None:
-        start_epoch, global_step = load_checkpoint(
-            resume_path,
-            model,
-            optimizer,
-            device,
-            steps_per_epoch,
-            config=config,
-            scaler=scaler,
-        )
-        print(f"resumed from {resume_path} | start_epoch={start_epoch} global_step={global_step}", flush=True)
 
     # 只有初始化/恢复检查全部通过后才写实际配置，避免失败命令污染既有目录。
-    (output_dir / "resolved_config.json").write_text(
+    resolved_config_path.write_text(
         json.dumps({key: value for key, value in config.items() if key != "_config_path"}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )

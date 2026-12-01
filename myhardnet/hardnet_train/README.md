@@ -26,7 +26,7 @@
 
 ## 输出文件
 
-训练结果默认写入 `../outputs/models/hardnet_train_mobile_256_fixed_candidate_pool_v3/`：
+当前 HardNet 256 维配置将训练结果写入 `../outputs/models/hardnet_256_full_val_loss/`：
 
 - `best.pt`：固定候选池协议上 `matching_composite_v1` 四项综合分数最高的 checkpoint；综合全部验证候选，不拆分同指/跨指分项。
 - `last.pt`：最后一个 epoch 的 checkpoint。
@@ -48,7 +48,7 @@ MACs，因此该统计适合做模型间统一比较，但不代表设备上的�
 - `train_loss`
 - `train_positive_tail_loss`
 - `train_positive_p95`、`train_positive_p99`
-- `val_loss`
+- `val_loss`：浮点验证逐 batch 复用完整 `HardNetLoss`（加权 top-k + 正样本 p95/p99 尾部惩罚），再按各 batch 样本数汇总。验证仍使用 `eval()`、无增强和固定 batch；训练与验证的 batch 大小可能不同。
 - `val_pos_mean`、`val_neg_mean`
 - `val_pos_p95`、`val_neg_p01`
 - `val_fpr_at_tpr95`
@@ -62,12 +62,12 @@ MACs，因此该统计适合做模型间统一比较，但不代表设备上的�
 
 浮点指标以 4 位有效数字写入 CSV；epoch 和早停计数保持整数。验证集只记录总体指标，不按同指/跨指拆分。
 
-训练曲线同步展示四项选模信号：训练/验证 loss、正样本 p95、FPR@TPR95 和平均正负距离间隔。旧 schema 的 `metrics.csv` 不能与新 schema 混写，继续训练必须使用匹配新策略的新输出目录。
+训练曲线同步展示四项选模信号：训练/验证 loss、正样本 p95、FPR@TPR95 和平均正负距离间隔。浮点 `val_loss` 改用完整训练损失后，综合分数随之改变。旧口径的浮点训练 checkpoint 和指标历史不能直接续训到新口径，请用独立目录启动实验。
 
 ## 网络架构切换
 
-`config.yaml` 默认使用 `mobile_hardnet`、`descriptor_dim: 256` 和 `output_dir: auto`。
-若把 `descriptor_dim` 改为 `auto`，两种保留架构都使用 128 维，并选择对应的独立输出目录：
+当前 `config.yaml` 使用 `hardnet`、`descriptor_dim: 256` 和独立实验输出目录。
+切换到下表的任一架构时，可以同时设置 `descriptor_dim: auto` 与 `output_dir: auto`，使用该架构的 128 维默认值和独立输出目录：
 
 | `model.architecture` | 自动维度 | 自动输出目录 | 网络状态 |
 | --- | ---: | --- | --- |
@@ -320,7 +320,7 @@ python -c "import torch; print('cuda_available=', torch.cuda.is_available()); pr
 
 前三个 `Test-Path` 应输出 `True`；正式 CUDA 训练时 `cuda_available` 也应为 `True`。
 
-如果还没有浮点 teacher，先执行：
+如果要训练默认的 MobileHardNet 浮点 teacher，先将浮点配置中的 `model.architecture` 设为 `mobile_hardnet`、`model.descriptor_dim` 设为 `256`、`output_dir` 设为 `auto`，并确认数据路径后执行：
 
 ```powershell
 $env:KMP_DUPLICATE_LIB_OK='TRUE'
@@ -449,7 +449,7 @@ python -m hardnet_train.train_binary `
 
 ## 早停规则
 
-训练监控固定验证 batch 计划上的 `matching_composite_v1` 四项综合分数。它只使用四项总体指标：动态 hard top-k 的 `val_loss`、完整合法候选池的 `val_neg_mean - val_pos_mean` 和 `val_fpr_at_tpr95`，以及总体正样本的 `val_pos_p95`。
+训练监控固定验证 batch 计划上的 `matching_composite_v1` 四项综合分数，使用 `val_loss`、完整合法候选池的 `val_neg_mean - val_pos_mean` 和 `val_fpr_at_tpr95`，以及总体正样本的 `val_pos_p95`。浮点 `val_loss` 使用完整 `HardNetLoss`，二值 `val_loss` 使用 Hamming 距离上的等权 top-k margin loss。
 
 当前正式配置将 `early_stop_patience` 设为 `0`，即关闭早停。启用后，连续 patience 个 epoch 没有让 `val_checkpoint_selection_score` 相对历史 best 提升配置比例，就停止训练：
 
@@ -536,7 +536,7 @@ p95 的权重。`train_positive_tail_loss` 记录该项加权后的损失；如�
 3. 每根手指的 `image_pair_id` 固定洗牌后依次使用，全部用完时重新洗牌循环；
 4. 同一 batch 中每根手指仍只使用一个 `image_pair_id`；
 5. 每轮验证复用完全相同的 batch 顺序和合法候选 mask；
-6. 完整合法候选池计算 ROC、FPR、TPR、EER 和负样本距离分布；每轮动态 top-k 只计算 active-triplet 和 margin loss。
+6. 完整合法候选池用于计算 ROC、FPR、TPR、EER 和负样本距离分布。每轮重新挖掘 top-k，供 loss 的排序项和 active-triplet 指标使用。
 
 例如：
 

@@ -7,8 +7,8 @@ seed: 42
 output_dir: ../outputs/models/hardnet_p7_l_float_256
 
 data:
-  train_csv: ../outputs/butieping/train_pairs.csv
-  val_csv: ../outputs/butieping/val_pairs.csv
+  train_csv: ../datasets/pair_build/train1/train_pairs.csv
+  val_csv: ../datasets/pair_build/train1/val_pairs.csv
   normalize: true
   # 只对训练 patch 在线增强；anchor/positive 独立采样，验证集始终保持原图。
   # patch 已按关键点方向对齐，因此几何扰动保持轻微，不使用翻转或大角度旋转。
@@ -88,7 +88,7 @@ training:
   log_interval: 50
 
 validation:
-  # 固定候选池协议：完整合法候选计算 ROC/FPR，动态 top-k 仅计算排序与 loss。
+  # 固定验证 batch 复用训练的完整 HardNetLoss，完整合法候选池用于 ROC/FPR。
   protocol: fixed_candidate_pool_v3
   seed: 10042
   # auto 使用 min(验证集可用手指数, batch_size)，保证每根手指至少贡献 1 对样本。
@@ -104,7 +104,7 @@ validation:
 checkpoint_selection:
   strategy: matching_composite_v1
   weights:
-    # 动态 hard top-k margin loss：1 - clamp(val_loss / (2 + margin), 0, 1)。
+    # 完整验证损失（加权 top-k 和正样本尾部项）：1 - clamp(val_loss / (2 + margin), 0, 1)。
     loss: 0.30
     # 完整合法候选池均值间隔：clamp((val_neg_mean - val_pos_mean) / 2, 0, 1)。
     distance_gap: 0.20

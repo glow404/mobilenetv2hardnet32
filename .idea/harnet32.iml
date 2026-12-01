@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<module type="PYTHON_MODULE" version="4">
+  <component name="NewModuleRootManager">
+    <content url="file://$MODULE_DIR$">
+      <excludeFolder url="file://$MODULE_DIR$/myhardnet/outputs/6m" />
+      <excludeFolder url="file://$MODULE_DIR$/myhardnet/outputs/butieping" />
+      <excludeFolder url="file://$MODULE_DIR$/myhardnet/outputs/models/3/m0/.ipynb_checkpoints" />
+      <excludeFolder url="file://$MODULE_DIR$/myhardnet/outputs/models/3/m1/.ipynb_checkpoints" />
+      <excludeFolder url="file://$MODULE_DIR$/myhardnet/outputs/models/hardnet_256_full_val_loss" />
+      <excludeFolder url="file://$MODULE_DIR$/myhardnet/outputs/models/hardnet_p7_l_float_256" />
+      <excludeFolder url="file://$MODULE_DIR$/myhardnet/outputs/normal-32" />
+      <excludeFolder url="file://$MODULE_DIR$/myhardnet/outputs/normal-pic" />
+      <excludeFolder url="file://$MODULE_DIR$/myhardnet/outputs/normal2" />
+      <excludeFolder url="file://$MODULE_DIR$/myhardnet/outputs/湿手指" />
+    </content>
+    <orderEntry type="inheritedJdk" />
+    <orderEntry type="sourceFolder" forTests="false" />
+  </component>
+</module>

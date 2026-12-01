@@ -18,7 +18,7 @@ from hardnet_train.data import (
     sample_unique_point_indices,
 )
 from hardnet_train.loss import HardNetLoss
-from hardnet_train.metrics import in_batch_descriptor_validation_metrics
+from hardnet_train.metrics import RunningMean, in_batch_descriptor_validation_metrics
 
 
 AUTO_VALIDATION_FINGER_COUNT = "auto"
@@ -415,9 +415,10 @@ def evaluate_fixed_validation_batches(
     amp_dtype: torch.dtype | None,
     channels_last: bool,
 ) -> dict[str, float]:
-    """对固定 batch 逐批执行与训练完全相同的候选掩码和 top-k loss。"""
+    """逐批计算完整的训练损失，并在固定候选池上统计匹配指标。"""
 
     model.eval()
+    loss_meter = RunningMean()
     distance_batches: list[InBatchValidationDistances] = []
     for batch in loader:
         anchor = batch["anchor"].to(device, non_blocking=True)
@@ -432,11 +433,12 @@ def evaluate_fixed_validation_batches(
         ):
             anchor_desc = model(anchor)
             positive_desc = model(positive)
-        _, stats = criterion(
+        loss, stats = criterion(
             anchor_desc.float(),
             positive_desc.float(),
             **_metadata_to_device(batch, device),
         )
+        loss_meter.update(loss.item(), anchor.size(0))
         distance_batches.append(
             detach_validation_distances_to_cpu(
                 InBatchValidationDistances(
@@ -450,8 +452,10 @@ def evaluate_fixed_validation_batches(
             )
         )
 
-    return summarize_in_batch_validation(
+    metrics = summarize_in_batch_validation(
         distance_batches,
         margin=criterion.margin,
         plan=plan,
     )
+    metrics["loss"] = loss_meter.value
+    return metrics

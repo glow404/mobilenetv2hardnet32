@@ -4,14 +4,14 @@
 # 模型、数据集、输出目录、Hadamard 开关、注册数量及匹配阈值变化时，优先只修改这里。
 
 output:
-  output_dir: ../outputs/测试新模型/hardnet-hadamard
+  output_dir: ../outputs/测试新模型/hardnetv0-hadamard
 
 runtime:
   skip_template_build: false
 
 data:
   # 使用生成 05_mask / 06_quality 时的最终图像；当前前端运行包含 V3 去噪。
-  image_root: ../datasets/butieping
+  image_root: ../datasets/normal31
 frontend:
   mask:
     enabled: false
@@ -42,7 +42,7 @@ quality_adaptation:
   # RANSAC 重投影容差和最大迭代次数暂时固定，始终使用 matching 基础配置。
 
 model:
-  checkpoint: ../outputs/models/hardnet_256_full_val_loss/best.pt
+  checkpoint: ../outputs/models/m0_256_v2/best.pt
   # 对浮点 checkpoint 做 Hadamard 二值化；关闭后走浮点 L2。
   hadamard_binarization:
     enabled: true

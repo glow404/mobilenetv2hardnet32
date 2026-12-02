@@ -76,7 +76,7 @@ python match_new\run_hardnet_matching.py `
     effective_config.yaml
     match_score_threshold_curve.csv
     far_frr_thresholds_<min>_<max>.csv
-    per_finger_far_frr_at_global_zero_far.csv
+    per_finger_far_frr_at_global_zero_far.csv  # 固定阈值 0.80 + 逐身份 FAR 目标表
     unlock_timing.json
     plots/
       score_distribution.png
@@ -365,11 +365,13 @@ FAR/FRR 阈值曲线仍写入 `match_score_threshold_curve.csv`，表示基于�
 
 固定阈值区间的 FAR/FRR 对照表由 `evaluation.far_frr_table` 控制，默认
 `0.50--0.85`（步长 `0.01`），写入 `far_frr_thresholds_0.50_0.85.csv`。此外，
-`per_finger_far_frr_at_global_zero_far.csv` 使用所有手指共同的
-“全局 FAR=0 且 FRR 最小”阈值：第一行是全体统计，后续各行按
-`owner_identity` 汇总单个注册手指的 FAR/FRR 及接受、拒绝计数。
-只有一个 identity、没有 impostor 尝试时，表中会将选择状态标记为
-`unavailable_no_impostor_attempts`，此时 FAR 不可估计。
+`per_finger_far_frr_at_global_zero_far.csv` 按 `operating_point` 分成两组：
+固定阈值 `0.80` 的 FAR/FRR，以及每个 `owner_identity` 各自选择 FAR 不超过
+`1/50000` 时 FRR 最低的阈值和 FAR/FRR。每组第一行是全体统计，后续行是单个注册手指；
+各行同时保留接受、拒绝计数。FAR 按实际 impostor 样本数离散计算，因此当样本数不足
+`50000` 时，`1/50000` 以下通常只能取零误接受；`max_impostor_accepts` 和
+`selection_status` 用于说明该工作点的计数约束和可用状态。没有 impostor 尝试时，
+`selection_status` 为 `unavailable_no_impostor_attempts`。
 
 `metrics.json` 的 `texture_verification_config` 会记录实际融合参数，`score_component_summary` 会分别汇总 genuine/impostor 中纹理参与次数，以及相对纯几何分数改变了多少次阈值判定。`matching_backend` 名称带有 `texture_fusion` 时，表示本次结果确实启用了 C 方案。
 

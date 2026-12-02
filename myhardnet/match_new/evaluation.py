@@ -594,63 +594,118 @@ def select_zero_far_min_frr_threshold(
     }
 
 
-def build_per_finger_far_frr_table(
-    score_rows: list[dict[str, Any]],
-    operating_point: dict[str, Any],
-) -> list[dict[str, Any]]:
-    """在同一个全局 FAR=0 工作点下汇总总体及每个注册手指的 FAR/FRR。
+def select_far_at_most_threshold(
+    labels: np.ndarray,
+    scores: np.ndarray,
+    target_far: float,
+) -> dict[str, Any]:
+    """选出实测 FAR 不超过目标值且 FRR 最低的阈值。"""
 
-    第一行固定为全体统计。每个手指采用 owner-centric 口径：
-    ``owner_identity`` 等于该手指的所有尝试构成分母，其中本人 query 是
-    genuine，其他手指 query 是 impostor。
-    """
+    label_values = np.asarray(labels, dtype=np.int32).reshape(-1)
+    score_values = np.asarray(scores, dtype=np.float64).reshape(-1)
+    if label_values.size != score_values.size:
+        raise ValueError(
+            "labels and scores must have the same length: "
+            f"labels={label_values.size}, scores={score_values.size}."
+        )
+    if not 0.0 <= target_far <= 1.0:
+        raise ValueError(f"target_far must be in [0,1], got {target_far}.")
+    if score_values.size and not np.all(np.isfinite(score_values)):
+        raise ValueError("Cannot select a FAR target threshold from non-finite scores.")
 
-    threshold = float(operating_point["threshold"])
-
-    def table_row(
-        scope: str,
-        identity_id: str,
-        labels: np.ndarray,
-        scores: np.ndarray,
-    ) -> dict[str, Any]:
-        rates = rate_at_threshold(labels, scores, threshold)
+    impostor_scores = score_values[label_values == 0]
+    if impostor_scores.size == 0:
         return {
-            "scope": scope,
-            "identity_id": identity_id,
-            "threshold": rates["threshold"],
-            "far": rates["far"],
-            "frr": rates["frr"],
-            "tar": rates["tar"],
-            "genuine_accept": rates["genuine_accept"],
-            "genuine_reject": rates["genuine_reject"],
-            "genuine_total": rates["genuine_total"],
-            "impostor_accept": rates["impostor_accept"],
-            "impostor_reject": rates["impostor_reject"],
-            "impostor_total": rates["impostor_total"],
-            "selection_status": operating_point.get("selection_status", ""),
-            "selection_rule": operating_point.get("selection_rule", ""),
-            "max_impostor_score_all_fingers": operating_point.get(
-                "max_impostor_score"
-            ),
+            **rate_at_threshold(label_values, score_values, 0.0),
+            "target_far": float(target_far),
+            "max_impostor_accepts": None,
+            "selection_status": "unavailable_no_impostor_attempts",
+            "selection_rule": "per_identity_far_at_most_target_then_min_frr",
+            "max_impostor_score": None,
         }
 
-    all_labels = np.asarray(
-        [int(row["label"]) for row in score_rows], dtype=np.int32
-    )
-    all_scores = np.asarray(
-        [float(row["score"]) for row in score_rows], dtype=np.float64
-    )
-    table = [table_row("all_fingers", "__ALL__", all_labels, all_scores)]
+    max_impostor_accepts = int(math.floor(target_far * impostor_scores.size + 1e-12))
+    if max_impostor_accepts >= impostor_scores.size:
+        threshold = 0.0
+    else:
+        descending_scores = np.sort(impostor_scores)[::-1]
+        threshold = float(np.nextafter(descending_scores[max_impostor_accepts], np.inf))
+    rates = rate_at_threshold(label_values, score_values, threshold)
+    return {
+        **rates,
+        "target_far": float(target_far),
+        "max_impostor_accepts": max_impostor_accepts,
+        "selection_status": "selected",
+        "selection_rule": "per_identity_far_at_most_target_then_min_frr",
+        "max_impostor_score": float(np.max(impostor_scores)),
+    }
+
+
+def build_per_finger_far_frr_table(
+    score_rows: list[dict[str, Any]],
+    *,
+    fixed_threshold: float = 0.80,
+    target_far: float = 1.0 / 50000.0,
+) -> list[dict[str, Any]]:
+    """输出固定阈值及逐身份 FAR 目标下的总体和单身份 FAR/FRR。
+
+    每个身份采用 owner-centric 口径：``owner_identity`` 的全部尝试构成
+    分母，其中本人 query 是 genuine，其他身份 query 是 impostor。
+    """
+
     rows_by_owner: dict[str, list[dict[str, Any]]] = {}
     for row in score_rows:
-        rows_by_owner.setdefault(
-            str(row.get("owner_identity", "")), []
-        ).append(row)
-    for identity_id in sorted(rows_by_owner):
-        rows = rows_by_owner[identity_id]
-        labels = np.asarray([int(row["label"]) for row in rows], dtype=np.int32)
-        scores = np.asarray([float(row["score"]) for row in rows], dtype=np.float64)
-        table.append(table_row("finger", identity_id, labels, scores))
+        rows_by_owner.setdefault(str(row.get("owner_identity", "")), []).append(row)
+
+    groups: list[tuple[str, str, list[dict[str, Any]]]] = [
+        ("all_fingers", "__ALL__", score_rows)
+    ]
+    groups.extend(
+        ("finger", identity_id, rows)
+        for identity_id, rows in sorted(rows_by_owner.items())
+    )
+
+    table: list[dict[str, Any]] = []
+    for operating_point in ("fixed_threshold_0.80", "per_identity_far_target"):
+        for scope, identity_id, rows in groups:
+            labels = np.asarray([int(row["label"]) for row in rows], dtype=np.int32)
+            scores = np.asarray([float(row["score"]) for row in rows], dtype=np.float64)
+            if operating_point == "fixed_threshold_0.80":
+                rates = rate_at_threshold(labels, scores, fixed_threshold)
+                selection_status = "fixed"
+                selection_rule = "fixed_threshold"
+                row_target_far = ""
+                max_impostor_accepts = ""
+                max_impostor_score = ""
+            else:
+                rates = select_far_at_most_threshold(labels, scores, target_far)
+                selection_status = rates["selection_status"]
+                selection_rule = rates["selection_rule"]
+                row_target_far = rates["target_far"]
+                max_impostor_accepts = rates["max_impostor_accepts"]
+                max_impostor_score = rates["max_impostor_score"]
+            table.append(
+                {
+                    "operating_point": operating_point,
+                    "scope": scope,
+                    "identity_id": identity_id,
+                    "threshold": rates["threshold"],
+                    "target_far": row_target_far,
+                    "far": rates["far"],
+                    "frr": rates["frr"],
+                    "tar": rates["tar"],
+                    "genuine_accept": rates["genuine_accept"],
+                    "genuine_reject": rates["genuine_reject"],
+                    "genuine_total": rates["genuine_total"],
+                    "impostor_accept": rates["impostor_accept"],
+                    "impostor_reject": rates["impostor_reject"],
+                    "impostor_total": rates["impostor_total"],
+                    "max_impostor_accepts": max_impostor_accepts,
+                    "selection_status": selection_status,
+                    "selection_rule": selection_rule,
+                    "max_impostor_score": max_impostor_score,
+                }
+            )
     return table
 
 
@@ -1523,7 +1578,7 @@ def run_descriptor_l2_evaluation(
     per_finger_far_frr_path = out / "per_finger_far_frr_at_global_zero_far.csv"
     write_csv_rows(
         per_finger_far_frr_path,
-        build_per_finger_far_frr_table(score_rows, zero_far_operating_point),
+        build_per_finger_far_frr_table(score_rows),
     )
     write_json(out / "metrics.json", metrics)
     write_yaml(out / "effective_config.yaml", effective_config)

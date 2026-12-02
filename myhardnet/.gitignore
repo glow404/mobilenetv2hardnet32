@@ -30,4 +30,3 @@ Desktop.ini
 
 # Keep trained model checkpoints in outputs/, but ignore other generated output files.
 outputs/**
-!outputs/models/**

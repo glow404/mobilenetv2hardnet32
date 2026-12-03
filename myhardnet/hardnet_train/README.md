@@ -35,6 +35,8 @@
 - `model_structure.md`：当前模型的 PyTorch 模块树、汇总参数量，以及按实际前向顺序整理的逐层输入/输出、作用、参数量和计算量表。
 - `model_structure.csv`：与 Markdown 逐层表相同的机器可读版本，使用 UTF-8 BOM，便于直接用 Excel 打开。
 
+浮点和二值训练跑完设定轮数或触发早停后，会自动精简 `best.pt` 和 `last.pt`。两个文件保留各自的权重、模型元数据和配置，移除 optimizer、AMP scaler、epoch 等顶层训练字段。每轮指标仍可从 `metrics.csv` 查询。训练中断时可用已保存的完整 `last.pt` 续训。精简后的 checkpoint 可用于推理，浮点产物也可用于初始化二值训练。`--resume` 需要完整的训练 checkpoint。
+
 每次启动浮点或二值训练都会在 checkpoint 的同一 `output_dir` 重新生成上述结构报告。
 计算量以单个 `[1,1,32,32]` patch 为单位：MACs 统计 Conv/Linear 乘加，FLOPs
 按 `1 MAC ≈ 2 FLOPs` 约算；归一化、激活、池化、插值、拼接和逐元素运算不计入
@@ -145,7 +147,7 @@ Set-Location C:\Users\ZYH\Desktop\harnet32\myhardnet
 
 `--smoke-test`显式使用64条训练/验证记录、batch 8、单手指、0个DataLoader worker，运行3轮×2步；第1轮只训练头，第2～3轮联合训练。默认输出为`outputs/models/hardnet_m0_direct_256bit_p9_smoke`。这是检查加载、融合、梯度、阶段切换、验证与保存的流程，不是精度或性能验收；单手指验证出现提示是预期行为。
 
-冒烟目录已有记录时，使用新的`--output-dir`，或加`--resume-auto`验证恢复。完成3轮后续训不会额外增加轮次。没有CUDA时可以在此命令加`--device cpu`；无需为短检查修改正式配置。
+冒烟中断后，可加`--resume-auto`从完整的`last.pt`恢复。若已跑完3轮，再次冒烟请指定新的`--output-dir`。没有CUDA时可加`--device cpu`。
 
 ### 3. 启动正式训练
 
@@ -176,13 +178,13 @@ Set-Location C:\Users\ZYH\Desktop\harnet32\myhardnet
 
 恢复原目录的last.pt、优化器、AMP scaler和global_step；头适配/联合阶段及退火位置不会重置。采样计划按绝对epoch恢复，但多worker增强和GPU运算不承诺逐bit复现。保留原配置与浮点源文件；源文件SHA256、阶段长度、总预算、LR、损失及数据配置变化会拒绝作为同一实验续训。
 
-不要在同一目录用较早的best.pt覆盖后续metrics历史。要从较早checkpoint建立分支，使用新的`--output-dir`和`--resume`绝对路径。正式配置的best仍按原有综合patch代理分数选择，可能出现在头适配期；检查checkpoint的training_stage和metrics中的train_joint_stage，最终仍按相同FAR比较身份级FRR。
+从较早的完整训练 checkpoint 建立分支时，使用新的`--output-dir`和`--resume`绝对路径。正式配置的best仍按原有综合patch代理分数选择，可能出现在头适配期。可查看 checkpoint 的`training_stage`和指标中的`train_joint_stage`，最终仍按相同FAR比较身份级FRR。
 
 ### 5. 使用新checkpoint匹配
 
 在新的匹配配置中设置模型checkpoint为P9的best.pt，`model.architecture: auto`、`descriptor_dim: auto`，关闭额外Hadamard后处理。P9已经输出二值码，不能再施加一次H变换。原模板与新模型编码不兼容，必须重新生成模板并使用新的模板目录。
 
-PyTorch和CPU ONNX Runtime均已接入：ORT导出完整student到logits，然后sign/pack，不再回到PyTorch执行独立哈希头。推理加载只依赖P9 checkpoint，不需要原浮点源文件或教师；训练/续训仍需源文件校验。参数净大小不等于训练checkpoint文件大小，后者还含优化器等状态。
+PyTorch和CPU ONNX Runtime均已接入：ORT导出完整student到logits，然后sign/pack，不再回到PyTorch执行独立哈希头。推理加载只依赖P9 checkpoint，不需要原浮点源文件或教师；训练/续训仍需源文件校验。
 
 本轮只完成代码、短流程和数值回归。冒烟结果不能证明精度提高，也不能认证完整识别100 ms或峰值ΔRSS 30 MB。
 
@@ -236,7 +238,7 @@ Set-Location C:\Users\ZYH\Desktop\harnet32\myhardnet
 & "C:\Users\ZYH\.conda\envs\hardnet-cuda\python.exe" -m hardnet_train.train_binary --config hardnet_train/config_binary_p7_l_direct_256.yaml --smoke-test --backbone-checkpoint "C:\Users\ZYH\Desktop\harnet32\myhardnet\outputs\models\hardnet_p7_l_float_256_smoke\best.pt"
 ```
 
-两阶段分别运行3轮×2步，输出目录末尾带`_smoke`。二值短检查必须显式指向浮点短检查的checkpoint，不能把短检查权重当成正式模型。短检查只证明代码流程可运行；单手指验证提示是预期行为。已有短检查目录请换`--output-dir`或使用`--resume-auto`。
+两阶段分别运行3轮×2步，输出目录末尾带`_smoke`。二值短检查必须显式指向浮点短检查的 checkpoint。单手指验证提示是预期行为。短检查中断后可使用`--resume-auto`，跑完后请换`--output-dir`再测。
 
 ### 4. 损失函数与改进顺序
 
@@ -403,7 +405,7 @@ python -m hardnet_train.train_binary `
 
 ### 续训命令
 
-从当前输出目录的 `last.pt` 恢复模型、optimizer、epoch、global step 和 AMP scaler：
+训练中断后，可从当前输出目录中已保存的完整 `last.pt` 恢复模型、optimizer、epoch、global step 和 AMP scaler。
 
 ```powershell
 $env:KMP_DUPLICATE_LIB_OK='TRUE'
@@ -428,7 +430,7 @@ python -m hardnet_train.train_binary `
 默认输出目录为 `outputs/models/hardnet_binary_mobile_256float_512bit_fixed_candidate_pool_v3/`：
 
 - `best.pt`：`val_checkpoint_selection_score` 最高的二值 checkpoint；
-- `last.pt`：最后完成 epoch 的 checkpoint，用于续训；
+- `last.pt`：最后完成 epoch 的 checkpoint，训练中断时可用于续训，正常结束后自动精简；
 - `metrics.csv`：训练损失、Hamming 验证、bit 分布和 checkpoint 选择指标；
 - `resolved_config.json`：应用命令行覆盖后的最终配置。
 

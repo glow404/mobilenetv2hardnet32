@@ -60,6 +60,7 @@ from hardnet_train.train import (
     append_metrics,
     configure_cuda,
     descriptor_loss_contract,
+    finalize_checkpoints,
     load_config,
     make_loader,
     move_optimizer_state_to_device,
@@ -73,6 +74,7 @@ from hardnet_train.train import (
     set_optimizer_lr,
     set_seed,
     train_augmentation_contract,
+    validate_resume_checkpoint_state,
     validate_resume_negative_sampling_contract,
 )
 from hardnet_train.validation import (
@@ -542,6 +544,7 @@ def load_binary_checkpoint(
     checkpoint = torch.load(checkpoint_path, map_location=device)
     if not isinstance(checkpoint, Mapping):
         raise ValueError(f"Unsupported binary checkpoint format: {checkpoint_path}")
+    validate_resume_checkpoint_state(checkpoint, checkpoint_path)
     validate_resume_negative_sampling_contract(checkpoint, config)
     if checkpoint.get("training_task") != "binary_descriptor":
         raise ValueError(
@@ -597,13 +600,12 @@ def load_binary_checkpoint(
                 "Binary checkpoint optimizer mismatch: "
                 f"checkpoint={saved_name}, configured={optimizer_name(optimizer)}."
             )
-    if "optimizer" in checkpoint:
-        optimizer.load_state_dict(checkpoint["optimizer"])
-        move_optimizer_state_to_device(optimizer, device)
+    optimizer.load_state_dict(checkpoint["optimizer"])
+    move_optimizer_state_to_device(optimizer, device)
     if scaler is not None and scaler.is_enabled() and "amp_scaler" in checkpoint:
         scaler.load_state_dict(checkpoint["amp_scaler"])
 
-    finished_epoch = int(checkpoint.get("epoch", 0))
+    finished_epoch = int(checkpoint["epoch"])
     global_step = int(
         checkpoint.get("global_step", finished_epoch * steps_per_epoch)
     )
@@ -913,6 +915,12 @@ def main() -> None:
         flush=True,
     )
 
+    completed_epoch = False
+    finalize_best = (
+        resume_path is not None
+        and resume_path.resolve() == (output_dir / "last.pt").resolve()
+        and metrics_path.is_file()
+    )
     for epoch in range(start_epoch, epochs + 1):
         if direct:
             # 续训从绝对epoch恢复采样计划，避免重放第1轮的batch索引。
@@ -994,6 +1002,7 @@ def main() -> None:
                 val_metrics,
                 scaler,
             )
+            finalize_best = True
 
         if early_best_selection_score == float("-inf"):
             early_best_selection_score = current_selection_score
@@ -1012,6 +1021,7 @@ def main() -> None:
             "no_improve_epochs": no_improve_epochs,
         }
         append_metrics(metrics_path, metric_row)
+        completed_epoch = True
         print(
             f"epoch={epoch} train_loss={train_metrics['loss']:.4f} "
             f"val_selection_score={current_selection_score:.6f} "
@@ -1029,6 +1039,9 @@ def main() -> None:
                 flush=True,
             )
             break
+
+    if completed_epoch:
+        finalize_checkpoints(output_dir, include_best=finalize_best)
 
 
 if __name__ == "__main__":

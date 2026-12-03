@@ -139,6 +139,10 @@ def build_template_timing_average(
     for field in (
         "hardnet_inference_device",
         "hardnet_inference_precision",
+        "hardnet_checkpoint_storage_dtype",
+        "hardnet_inference_weight_dtype",
+        "hardnet_inference_input_dtype",
+        "hardnet_inference_precision_mode",
         "hardnet_inference_backend",
         "hardnet_inference_mkldnn",
         "hardnet_inference_channels_last",

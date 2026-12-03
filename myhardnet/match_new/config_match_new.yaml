@@ -9,7 +9,7 @@ extends: config_match_tuning.yaml
 
 runtime:
   # 每个 query 比对的非本人 identity 数量：-1 表示全量，正式 FAR 评估应使用 -1。
-  max_impostor_identities_per_query: -1
+  max_impostor_identities_per_query: 0
 
   # 调试裁剪：只保留前 N 个 identity；0 表示不限制。正式实验必须为 0。
   limit_identities: 0

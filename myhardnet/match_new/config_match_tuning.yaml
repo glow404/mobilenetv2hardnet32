@@ -4,7 +4,7 @@
 # 模型、数据集、输出目录、Hadamard 开关、注册数量及匹配阈值变化时，优先只修改这里。
 
 output:
-  output_dir: ../outputs/normal_67/hardnetv0-hadamard
+  output_dir: ../outputs/测试新模型/hardnetv0fp16-hadamard
 
 runtime:
   skip_template_build: false
@@ -42,7 +42,7 @@ quality_adaptation:
   # RANSAC 重投影容差和最大迭代次数暂时固定，始终使用 matching 基础配置。
 
 model:
-  checkpoint: ../models/m0_256_v2/best.pt
+  checkpoint: ../models/m0_256_v2/best_fp16.pt
   # 对浮点 checkpoint 做 Hadamard 二值化；关闭后走浮点 L2。
   hadamard_binarization:
     enabled: true

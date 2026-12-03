@@ -220,6 +220,28 @@ python match_new\run_hardnet_matching.py `
 `--hamming-ratio-threshold`。切换 checkpoint 或 Hadamard 开关会改变描述子契约，
 必须重新构建模板，不能同时使用 `--skip-template-build`；只修改 ratio 阈值时可以复用模板。
 
+### 使用 FP16 权重文件
+
+从 `myhardnet` 目录运行，原有默认配置不变：
+
+```powershell
+python -m match_new.run_hardnet_matching `
+  --model-path models/m0_256_v2/best_fp16.pt `
+  --output-dir outputs/m0_fp16_hadamard `
+  --hadamard-binarization --no-skip-template-build
+```
+
+CPU 上的 PyTorch、ONNX Runtime 和 OpenVINO 会把已舍入的 FP16 权重加载为
+FP32，继续用 FP32 计算。这样可以缩小 checkpoint 文件，但不代表 CPU 推理加速
+或运行内存减半。CUDA 上同时设置 `model.inference_backend: pytorch`、
+`model.device: cuda`、`model.inference_precision: fp16` 时，FP16 浮点 checkpoint
+使用 FP16 模型与输入；FP32 checkpoint 仍使用 FP32 权重加 autocast。
+浮点描述子仍返回 FP32，开启 Hadamard 时仍返回 packed uint8。计时汇总分别记录
+checkpoint 存储类型、推理权重/输入类型和是否使用 autocast。
+
+使用独立输出目录重建模板，不要混用原 FP32 模型生成的特征；更换 checkpoint 后
+应用相同数据复测 FAR/FRR，再决定是否沿用原匹配阈值。
+
 **正式运行与评估**：当前只保留一个离线评估入口，身份级匹配采用上述早停；所有原有 CSV、JSON、阈值曲线、耗时和失败样本文件照常生成。由于早停返回首个达标模板分数，本次输出不代表完整模板最大分数的 FAR/FRR 标定。
 
 **离线评估说明**：每个 query 的本人和非本人身份匹配都会在某个注册模板分数达到该 query 的 `effective_identity_acceptance_threshold` 后提前停止；若未达到阈值，则继续遍历剩余模板。早停时返回首个达标模板分数；未早停时返回已计算模板中的最高分。所有原有输出文件仍照常生成，并标记为 `early_stop_query_pool_evaluation`；这些分数不代表完整遍历模板的最大分数。

@@ -28,8 +28,10 @@ import json
 import math
 import os
 import random
+import tempfile
 import time
 from collections.abc import Mapping
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -81,6 +83,21 @@ from hardnet_train.validation import (
 
 
 FLOAT_VALIDATION_LOSS_KIND = "hardnet_loss_v1"
+INFERENCE_UNUSED_CHECKPOINT_FIELDS = frozenset({
+    "epoch",
+    "global_step",
+    "negative_sampling_contract",
+    "descriptor_loss_contract",
+    "train_augmentation_contract",
+    "model_parameter_count",
+    "model_macs_per_patch",
+    "optimizer",
+    "optimizer_name",
+    "metrics",
+    "checkpoint_selection_strategy",
+    "checkpoint_selection_score",
+    "amp_scaler",
+})
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
@@ -727,6 +744,47 @@ def save_checkpoint(
     torch.save(payload, path)
 
 
+def finalize_checkpoints(output_dir: Path, *, include_best: bool) -> None:
+    """训练正常结束后，从各自的 checkpoint 剔除顶层训练字段。"""
+    best_path = output_dir / "best.pt"
+    paths = [best_path] if include_best and best_path.is_file() else []
+    paths.append(output_dir / "last.pt")
+    staged: list[tuple[Path, Path]] = []
+    with ExitStack() as cleanup:
+        for path in paths:
+            checkpoint = torch.load(path, map_location="cpu")
+            if not isinstance(checkpoint, Mapping) or not isinstance(checkpoint.get("model"), Mapping):
+                raise ValueError(f"Unsupported checkpoint format: {path}")
+            if INFERENCE_UNUSED_CHECKPOINT_FIELDS.isdisjoint(checkpoint):
+                continue
+            payload = {
+                key: value for key, value in checkpoint.items()
+                if key not in INFERENCE_UNUSED_CHECKPOINT_FIELDS
+            }
+            with tempfile.NamedTemporaryFile(dir=output_dir, suffix=".tmp", delete=False) as handle:
+                temp_path = Path(handle.name)
+                cleanup.callback(temp_path.unlink, missing_ok=True)
+                torch.save(payload, handle)
+            staged.append((temp_path, path))
+
+        # 最后发布 last.pt，前面的准备或替换失败时仍可从它续训。
+        for temp_path, path in staged:
+            os.replace(temp_path, path)
+
+    if staged:
+        names = ", ".join(path.name for _, path in staged)
+        print(f"finalized inference checkpoints in {output_dir}: {names}", flush=True)
+
+
+def validate_resume_checkpoint_state(checkpoint: Mapping[str, Any], path: Path) -> None:
+    """及早识别已经剔除训练状态的推理 checkpoint。"""
+    if checkpoint.get("inference_only") or "epoch" not in checkpoint or "optimizer" not in checkpoint:
+        raise ValueError(
+            f"Checkpoint cannot be used to resume training: {path}. "
+            "Use a full training checkpoint saved before finalization."
+        )
+
+
 def move_optimizer_state_to_device(optimizer: torch.optim.Optimizer, device: torch.device) -> None:
     """把 optimizer state 中的 tensor 移动到当前训练设备。
 
@@ -751,6 +809,7 @@ def load_checkpoint(
     checkpoint = torch.load(checkpoint_path, map_location=device)
     if not isinstance(checkpoint, Mapping):
         raise ValueError(f"Unsupported checkpoint format: {checkpoint_path}")
+    validate_resume_checkpoint_state(checkpoint, checkpoint_path)
     if checkpoint.get("validation_loss_kind") != FLOAT_VALIDATION_LOSS_KIND:
         raise ValueError(
             "Checkpoint uses a different validation loss and best-score history. "
@@ -781,18 +840,17 @@ def load_checkpoint(
                 f"checkpoint={normalized_saved_optimizer}, configured={optimizer_name(optimizer)}. "
                 "Changing optimizer requires a new output directory and training from scratch."
             )
-    if "optimizer" in checkpoint:
-        try:
-            optimizer.load_state_dict(checkpoint["optimizer"])
-        except ValueError as exc:
-            raise ValueError(
-                "Checkpoint optimizer state is incompatible with the configured decay/no-decay groups. "
-                "Start a new experiment instead of restoring the old optimizer state."
-            ) from exc
-        move_optimizer_state_to_device(optimizer, device)
+    try:
+        optimizer.load_state_dict(checkpoint["optimizer"])
+    except ValueError as exc:
+        raise ValueError(
+            "Checkpoint optimizer state is incompatible with the configured decay/no-decay groups. "
+            "Start a new experiment instead of restoring the old optimizer state."
+        ) from exc
+    move_optimizer_state_to_device(optimizer, device)
     if scaler is not None and scaler.is_enabled() and "amp_scaler" in checkpoint:
         scaler.load_state_dict(checkpoint["amp_scaler"])
-    finished_epoch = int(checkpoint.get("epoch", 0))
+    finished_epoch = int(checkpoint["epoch"])
     global_step = int(checkpoint.get("global_step", finished_epoch * steps_per_epoch))
     return finished_epoch + 1, global_step
 
@@ -1319,6 +1377,12 @@ def main() -> None:
     if start_epoch > epochs:
         print(f"nothing to train: start_epoch={start_epoch} > epochs={epochs}", flush=True)
 
+    completed_epoch = False
+    finalize_best = (
+        resume_path is not None
+        and resume_path.resolve() == (output_dir / "last.pt").resolve()
+        and metrics_path.is_file()
+    )
     for epoch in range(start_epoch, epochs + 1):
         if model_architecture(model) == "plain_spatial_l":
             # 新方案续训按绝对epoch恢复采样计划，避免重新播放第一轮的batch。
@@ -1382,6 +1446,7 @@ def main() -> None:
                 scaler=scaler,
                 model_macs_per_patch=model_macs_per_patch,
             )
+            finalize_best = True
 
         # 综合分数越高越好；min_delta 表示相对分数提升比例。
         if early_best_selection_score == float("-inf"):
@@ -1419,6 +1484,7 @@ def main() -> None:
             "no_improve_epochs": no_improve_epochs,
         }
         append_metrics(output_dir / "metrics.csv", metric_row)
+        completed_epoch = True
 
         print(
             f"epoch={epoch} done "
@@ -1448,6 +1514,9 @@ def main() -> None:
     if not args.no_plot:
         plot_training_curves(output_dir / "metrics.csv", output_dir / "training_curves.png")
         print(f"saved training curves to {output_dir / 'training_curves.png'}", flush=True)
+
+    if completed_epoch:
+        finalize_checkpoints(output_dir, include_best=finalize_best)
 
 
 if __name__ == "__main__":

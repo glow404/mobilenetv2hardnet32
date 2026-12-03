@@ -75,8 +75,14 @@ def ensure_onnx_model(
     """Export/cache the inference graph, invalidating it when model inputs change."""
 
     checkpoint = Path(checkpoint_path).expanduser().resolve()
+    export_graph = _InferenceExportGraph(model.eval(), native_binary=native_binary).eval()
+    input_dtype = next(
+        (param.dtype for param in export_graph.parameters() if param.is_floating_point()),
+        torch.float32,
+    )
     metadata = {
         "checkpoint_sha256": _checkpoint_sha256(checkpoint),
+        "input_dtype": str(input_dtype).removeprefix("torch."),
         "native_binary": bool(native_binary),
         "patch_size": int(patch_size),
         "fused_conv_bn_pairs": int(fused_conv_bn_pairs),
@@ -115,8 +121,7 @@ def ensure_onnx_model(
     temp_path = onnx_path.with_name(
         f"{onnx_path.stem}.{os.getpid()}.tmp.onnx"
     )
-    sample = torch.zeros((1, 1, patch_size, patch_size), dtype=torch.float32)
-    export_graph = _InferenceExportGraph(model.eval(), native_binary=native_binary).eval()
+    sample = torch.zeros((1, 1, patch_size, patch_size), dtype=input_dtype)
     try:
         with torch.inference_mode():
             torch.onnx.export(
@@ -183,7 +188,10 @@ class OnnxRuntimeCPUBackend:
             sess_options=options,
             providers=["CPUExecutionProvider"],
         )
-        self.input_name = self.session.get_inputs()[0].name
+        input_info = self.session.get_inputs()[0]
+        if input_info.type != "tensor(float)":
+            raise ValueError(f"ONNX Runtime CPU expects an FP32 graph input, got {input_info.type}.")
+        self.input_name = input_info.name
         self.output_name = self.session.get_outputs()[0].name
 
     @staticmethod
@@ -226,6 +234,9 @@ class OpenVINOCPUBackend:
         self.compiled_model = core.compile_model(network, "CPU", compile_config)
         self.request = self.compiled_model.create_infer_request()
         self.input_port = self.compiled_model.input(0)
+        input_type = self.input_port.get_element_type()
+        if input_type != ov.Type.f32:
+            raise ValueError(f"OpenVINO CPU expects an FP32 graph input, got {input_type}.")
         self.output_port = self.compiled_model.output(0)
 
     @staticmethod

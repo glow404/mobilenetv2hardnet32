@@ -72,6 +72,29 @@ HARDNET_INFERENCE_STAGE_FIELDS = (
 )
 
 
+def _checkpoint_storage_dtype(
+    checkpoint: Mapping[str, Any], state: Mapping[str, Any]
+) -> str:
+    """读取浮点权重的实际存储类型；整数 BN 计数不参与判断。"""
+
+    dtypes = {
+        str(tensor.dtype).removeprefix("torch.")
+        for tensor in state.values()
+        if isinstance(tensor, torch.Tensor) and tensor.is_floating_point()
+    }
+    actual = dtypes.pop() if len(dtypes) == 1 else "mixed" if dtypes else "unknown"
+    declared = checkpoint.get("inference_dtype")
+    if declared is not None:
+        declared = str(declared).strip().lower()
+        declared = {"fp16": "float16", "fp32": "float32"}.get(declared, declared)
+        if declared not in {"float16", "float32"} or declared != actual:
+            raise ValueError(
+                f"Checkpoint inference_dtype={declared!r} does not match supported "
+                f"model tensor dtype ({actual})."
+            )
+    return actual
+
+
 def fuse_inference_conv_bn(model: torch.nn.Module) -> int:
     """原地融合 eval 模型中 Sequential 内直接相邻的 Conv2d–BatchNorm2d。
 
@@ -396,8 +419,8 @@ def patchable_keypoints(
 class HardNetDescriptor:
     """HardNet 批量推理器，供离线模板构建和评估流程共用。
 
-    CUDA 模式支持 FP16/BF16 autocast、channels-last、锁页内存异步传输和
-    cuDNN benchmark；PyTorch CPU 模式支持 FP32、oneDNN 和 channels-last。
+    CUDA 模式支持 FP16 权重推理、FP16/BF16 autocast、channels-last、锁页内存
+    异步传输和 cuDNN benchmark；PyTorch CPU 模式使用 FP32。
     CPU 也可选择 ONNX Runtime/OpenVINO，统一共享后处理和输出契约。
     所有 batch 在设备侧拼接后只回传一次，减少同步次数。
     """
@@ -493,9 +516,6 @@ class HardNetDescriptor:
                 )
             )
         )
-        self._configure_precision(config)
-        self._configure_cuda_backend(config)
-
         checkpoint_path = resolve_path(
             config,
             get_nested(config, "model", "checkpoint"),
@@ -550,7 +570,20 @@ class HardNetDescriptor:
                     f"config={configured_descriptor_dim}, checkpoint={saved_descriptor_dim}."
                 )
 
-        state = checkpoint["model"] if "model" in checkpoint else checkpoint
+        state = checkpoint.get("model", checkpoint)
+        if not isinstance(state, Mapping):
+            raise ValueError(f"Unsupported model state format: {checkpoint_path}")
+        self.checkpoint_storage_dtype = _checkpoint_storage_dtype(checkpoint, state)
+        self._configure_precision(config, descriptor_kind)
+        self._configure_cuda_backend(config)
+        if self.device.type == "cpu" and self.checkpoint_storage_dtype == "float16":
+            warnings.warn(
+                f"FP16 checkpoint {checkpoint_path.name}: {self.inference_backend} CPU "
+                "uses FP32 inference with FP16-rounded weights.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
         requested_architecture = str(
             get_nested(config, "model", "architecture", default="auto")
         ).strip().lower()
@@ -754,7 +787,7 @@ class HardNetDescriptor:
             fuse_inference_conv_bn(self.model) if self.fuse_conv_bn else 0
         )
         try:
-            self.model.to(self.device)
+            self.model.to(device=self.device, dtype=self.model_dtype)
             if self.channels_last:
                 self.model.to(memory_format=torch.channels_last)
         except RuntimeError as exc:
@@ -812,8 +845,10 @@ class HardNetDescriptor:
         self.amp_enabled = False
         self.amp_dtype = None
         self.inference_precision = "fp32"
+        self.model_dtype = torch.float32
         self.model.to(
             device=self.device,
+            dtype=self.model_dtype,
             memory_format=(
                 torch.channels_last
                 if self.channels_last
@@ -821,8 +856,10 @@ class HardNetDescriptor:
             ),
         )
 
-    def _configure_precision(self, config: Mapping[str, Any]) -> None:
-        """解析工程推理精度，并配置 autocast 数据类型。"""
+    def _configure_precision(
+        self, config: Mapping[str, Any], descriptor_kind: str
+    ) -> None:
+        """分别配置模型/输入 dtype 和 CUDA autocast。"""
 
         precision = str(
             get_nested(
@@ -832,19 +869,23 @@ class HardNetDescriptor:
                 default="fp32",
             )
         ).strip().lower()
+        self.model_dtype = torch.float32
+        self.amp_enabled = False
+        self.amp_dtype: torch.dtype | None = None
+        self.inference_precision = "fp32"
         if precision in {"", "off", "none", "fp32", "float32"}:
-            self.amp_enabled = False
-            self.amp_dtype: torch.dtype | None = None
-            self.inference_precision = "fp32"
             return
         if precision in {"fp16", "float16"}:
-            self.amp_enabled = self.device.type == "cuda"
-            self.amp_dtype = (
-                torch.float16 if self.amp_enabled else None
-            )
-            self.inference_precision = (
-                "fp16" if self.amp_enabled else "fp32"
-            )
+            if self.device.type == "cuda":
+                self.inference_precision = "fp16"
+                if (
+                    descriptor_kind == FLOAT_DESCRIPTOR_KIND
+                    and self.checkpoint_storage_dtype == "float16"
+                ):
+                    self.model_dtype = torch.float16
+                else:
+                    self.amp_enabled = True
+                    self.amp_dtype = torch.float16
             return
         if precision in {"bf16", "bfloat16"}:
             if (
@@ -951,6 +992,12 @@ class HardNetDescriptor:
             "hardnet_inference_ms": total_ms,
             "hardnet_inference_device": str(self.device),
             "hardnet_inference_precision": self.inference_precision,
+            "hardnet_checkpoint_storage_dtype": self.checkpoint_storage_dtype,
+            "hardnet_inference_weight_dtype": str(self.model_dtype).removeprefix("torch."),
+            "hardnet_inference_input_dtype": str(self.model_dtype).removeprefix("torch."),
+            "hardnet_inference_precision_mode": (
+                "autocast" if self.amp_enabled else "native"
+            ),
             "hardnet_inference_backend": self.inference_backend,
             "hardnet_inference_mkldnn": bool(self.mkldnn_enabled),
             "hardnet_inference_channels_last": bool(self.channels_last),
@@ -1023,6 +1070,7 @@ class HardNetDescriptor:
 
             batch = source_batch.to(
                 self.device,
+                dtype=self.model_dtype,
                 non_blocking=self.pin_memory,
             )
             end_stage("hardnet_batch_prepare_ms", stage_started)

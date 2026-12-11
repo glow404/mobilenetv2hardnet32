@@ -130,6 +130,12 @@ def default_output_dir(architecture: str, descriptor_dim: Any = None) -> str:
     architecture_label = {
         "mobile_hardnet": "mobile",
         "hardnet": "hardnet",
+        "hardnet_dw_head": "hardnet_dw_head",
+        "hardnet_dw_stage2": "hardnet_dw_stage2",
+        "hardnet_dw_stage3": "hardnet_dw_stage3",
+        "hardnet_gap_linear_stage1": "hardnet_gap_linear_stage1",
+        "hardnet_gap_linear_stage2": "hardnet_gap_linear_stage2",
+        "hardnet_gap_linear_stage3": "hardnet_gap_linear_stage3",
         "plain_spatial_l": "p7_l",
     }[normalized]
     return (

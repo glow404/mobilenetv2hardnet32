@@ -96,6 +96,26 @@ model:
 
 该设置会使用 128 维描述子及对应输出目录。移除不再支持的架构后，当前公共训练参数仍保留 `dropout: 0.12`、`warmup_epochs: 3`、`lr: 0.08`；切换架构不会自动调整这些参数。复现已有实验时应使用该实验的 `resolved_config.json`。
 
+## m0 Depthwise 三种浮点结构
+
+三种结构均使用 32×32 输入、256 维 L2 单位描述子以及同一份训练数据、采样、损失和优化器配置。结构复杂度来自对应 `model_structure.md` 报告；MACs 统计 Conv/Linear，不代表实际设备延迟。
+
+| 配置 | `model.architecture` | 结构差异 | 参数量 | MACs/patch | 自动输出目录 |
+| --- | --- | --- | ---: | ---: | --- |
+| `config_m0_dw_head_256.yaml` | `hardnet_dw_head` | 保留 m0 主干，只把完整 8×8 描述卷积分解为 depthwise 空间卷积和 1×1 通道投影 | 327,840 | 38,084,608 | `outputs/models/hardnet_train_hardnet_dw_head_256_fixed_candidate_pool_v3` |
+| `config_m0_dw_stage2_256.yaml` | `hardnet_dw_stage2` | 另将 `features.3`、`features.5` 换为 depthwise-separable 卷积 | 165,728 | 21,528,576 | `outputs/models/hardnet_train_hardnet_dw_stage2_256_fixed_candidate_pool_v3` |
+| `config_m0_dw_stage3_256.yaml` | `hardnet_dw_stage3` | 保留 `features.0` 普通卷积，将 `features.1`–`features.5` 和描述头换为 depthwise-separable 结构 | 76,768 | 5,156,864 | `outputs/models/hardnet_train_hardnet_dw_stage3_256_fixed_candidate_pool_v3` |
+
+从 `myhardnet` 目录依次启动：
+
+```powershell
+python -m hardnet_train.train --config hardnet_train/config_m0_dw_head_256.yaml
+python -m hardnet_train.train --config hardnet_train/config_m0_dw_stage2_256.yaml
+python -m hardnet_train.train --config hardnet_train/config_m0_dw_stage3_256.yaml
+```
+
+每个配置继承当前 m0 对照配方：100 epochs、每轮 1000 steps、batch 256、SGD+Nesterov、seed 42、在线增强和固定候选池验证。各模型独立保存 `best.pt`、`last.pt`、`metrics.csv`、`resolved_config.json` 及模型结构报告。需要快速检查时，可在相应命令后增加 `--smoke-test --no-plot`；这只验证短流程，不代表精度结果。
+
 ## 训练在线增强
 
 浮点训练的两种架构和二值训练共用 `FingerprintPairDataset`，默认只对训练集启用

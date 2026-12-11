@@ -1,0 +1,38 @@
+<Slide style={{ width: 1280, height: 720, padding: 60, background: '#FFFFFF', fontFamily: '思源黑体', color: '#12377F' }}>
+  <Box style={{ height: 20 }}><Text style={{ fontSize: 14, color: '#50658A' }}>03 / Conv2d 优化原理 · 方案一</Text></Box>
+  <Box style={{ marginTop: 8, height: 52 }}><Text style={{ fontSize: 34, fontWeight: 'bold' }}>方案一：8×8 全卷积拆成 Depthwise＋Pointwise</Text></Box>
+  <Box style={{ marginTop: 8, height: 1, background: '#C9DCF5' }} />
+  <Box style={{ marginTop: 16, height: 452 }}>
+    <svg width={1160} height={250} viewBox='0 0 1160 250'>
+      <defs><marker id='a5' viewBox='0 0 10 10' refX='8' refY='5' markerWidth='6' markerHeight='6' orient='auto'><path d='M2 1L8 5L2 9' fill='none' stroke='#175EEC' strokeWidth='1.5' /></marker></defs>
+      <text x='16' y='25' fill='#50658A' fontSize='17'>优化前：空间与通道一次混合</text>
+      <rect x='16' y='42' width='180' height='62' rx='8' fill='#E0ECFA' /><text x='106' y='79' textAnchor='middle' fill='#12377F' fontSize='19'>128×8×8</text>
+      <line x1='204' y1='73' x2='270' y2='73' stroke='#175EEC' strokeWidth='2' markerEnd='url(#a5)' />
+      <rect x='282' y='42' width='330' height='62' rx='8' fill='#12377F' /><text x='447' y='79' textAnchor='middle' fill='#FFFFFF' fontSize='19'>Conv 128→256 / 8×8 / g=1</text>
+      <line x1='620' y1='73' x2='686' y2='73' stroke='#175EEC' strokeWidth='2' markerEnd='url(#a5)' />
+      <rect x='698' y='42' width='180' height='62' rx='8' fill='#E0ECFA' /><text x='788' y='79' textAnchor='middle' fill='#12377F' fontSize='19'>256×1×1</text>
+      <text x='922' y='79' fill='#12377F' fontSize='20' fontWeight='bold'>2,097,152</text>
+      <text x='16' y='151' fill='#175EEC' fontSize='17' fontWeight='bold'>优化后：先逐通道空间投影，再混合通道</text>
+      <rect x='16' y='168' width='164' height='62' rx='8' fill='#E0ECFA' /><text x='98' y='205' textAnchor='middle' fill='#12377F' fontSize='19'>128×8×8</text>
+      <line x1='188' y1='199' x2='234' y2='199' stroke='#175EEC' strokeWidth='2' markerEnd='url(#a5)' />
+      <rect x='246' y='168' width='280' height='62' rx='8' fill='#175EEC' /><text x='386' y='194' textAnchor='middle' fill='#FFFFFF' fontSize='18' fontWeight='bold'>DW 128→128 / 8×8</text><text x='386' y='217' textAnchor='middle' fill='#E0ECFA' fontSize='15'>groups=128 · 8,192</text>
+      <line x1='534' y1='199' x2='580' y2='199' stroke='#175EEC' strokeWidth='2' markerEnd='url(#a5)' />
+      <rect x='592' y='168' width='254' height='62' rx='8' fill='#175EEC' opacity='0.86' /><text x='719' y='194' textAnchor='middle' fill='#FFFFFF' fontSize='18' fontWeight='bold'>PW 128→256 / 1×1</text><text x='719' y='217' textAnchor='middle' fill='#E0ECFA' fontSize='15'>groups=1 · 32,768</text>
+      <line x1='854' y1='199' x2='900' y2='199' stroke='#175EEC' strokeWidth='2' markerEnd='url(#a5)' />
+      <rect x='912' y='168' width='164' height='62' rx='8' fill='#E0ECFA' /><text x='994' y='205' textAnchor='middle' fill='#12377F' fontSize='19'>256×1×1</text>
+    </svg>
+    <Box style={{ marginTop: 16, height: 186, flexDirection: 'row' }}>
+      <Box style={{ width: 680, paddingRight: 32 }}>
+        <Text style={{ fontSize: 22, fontWeight: 'bold' }}>输出不变，计算自由度被分解</Text>
+        <Text style={{ marginTop: 12, fontSize: 19, lineHeight: 1.55 }}>Depthwise：128×8×8＝8,192 参数<br />Pointwise：128×256＝32,768 参数<br />合计：40,960 参数，也是 40,960 MACs</Text>
+        <Text style={{ marginTop: 12, fontSize: 17, color: '#50658A' }}>两层之间不插入 BN 或激活，保留可学习的空间位置权重。</Text>
+      </Box>
+      <Box style={{ width: 480, paddingLeft: 32, borderLeft: '1px solid #C9DCF5' }}>
+        <Text style={{ fontSize: 18, color: '#50658A' }}>描述头参数量与 MACs 降幅</Text>
+        <Text style={{ fontSize: 82, fontWeight: 'bold', fontFamily: 'Barlow Condensed, 思源黑体', color: '#175EEC', lineHeight: 1.1 }}>98.05%</Text>
+        <Text style={{ fontSize: 18 }}>2.097M → 0.041M</Text>
+      </Box>
+    </Box>
+  </Box>
+  <Box style={{ marginTop: 12, height: 20, flexDirection: 'row', justifyContent: 'space-between' }}><Text style={{ fontSize: 14, color: '#50658A' }}>DW＝逐通道空间卷积；PW＝1×1 跨通道投影</Text><Text style={{ fontSize: 14, color: '#50658A' }}>05</Text></Box>
+</Slide>

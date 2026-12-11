@@ -146,6 +146,8 @@ def _layer_purpose(module: nn.Module) -> str:
         )
     if isinstance(module, nn.AdaptiveAvgPool2d):
         return f"自适应全局/区域平均池化到 {module.output_size}"
+    if isinstance(module, nn.Flatten):
+        return f"从第 {module.start_dim} 维开始展平，为 Linear 投影准备二维输入"
     if isinstance(module, nn.Identity):
         return "恒等映射，保持残差捷径不变"
 

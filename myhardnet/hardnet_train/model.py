@@ -1,7 +1,8 @@
 """HardNet 系列 32×32 灰度 patch 描述子网络。
 
-本模块保留旧 HardNet 的稳定 checkpoint 协议，提供 MobileHardNet 和窄通道
-PlainSpatialL（P7-L）主干。各模型通过 `forward_features()` 暴露归一化前
+本模块保留旧 HardNet 的稳定 checkpoint 协议，提供描述头深度可分离的
+DepthwiseHeadHardNet、MobileHardNet 和窄通道 PlainSpatialL（P7-L）主干。
+各模型通过 `forward_features()` 暴露归一化前
 特征 `q` 和 L2 单位描述子 `f`，
 供浮点匹配及独立 hash head 共用。
 """
@@ -57,20 +58,39 @@ class HardNet(nn.Module):
         # P7-L只改变通道宽度；层次和state_dict键保持相同，便于复用头融合逻辑。
         widths = (1, *self.channels)
         self.features = nn.Sequential(
-            *(self._conv_block(widths[i], widths[i + 1], stride=stride)
+            *(self._make_feature_block(i, widths[i], widths[i + 1], stride)
               for i, stride in enumerate((1, 1, 2, 1, 2, 1))),
             nn.Dropout(p=float(dropout)),
-            nn.Conv2d(
-                self.channels[-1],
-                self.descriptor_dim,
-                kernel_size=8,
-                stride=1,
-                padding=0,
-                bias=False,
-            ),
-            nn.BatchNorm2d(self.descriptor_dim, affine=final_bn_affine),
+            self._make_global_projection(),
+            self._make_final_batch_norm(final_bn_affine),
         )
         self.reset_parameters()
+
+    def _make_feature_block(
+        self,
+        index: int,
+        in_channels: int,
+        out_channels: int,
+        stride: int,
+    ) -> nn.Sequential:
+        """按层序号构造主干块，供分阶段轻量化变体选择性替换。"""
+        del index
+        return self._conv_block(in_channels, out_channels, stride)
+
+    def _make_global_projection(self) -> nn.Module:
+        """构造完整 8×8 空间投影；子类可替换头部而不改变主干。"""
+        return nn.Conv2d(
+            self.channels[-1],
+            self.descriptor_dim,
+            kernel_size=8,
+            stride=1,
+            padding=0,
+            bias=False,
+        )
+
+    def _make_final_batch_norm(self, affine: bool) -> nn.Module:
+        """构造描述头后的归一化层；GAP+Linear 变体改用 BatchNorm1d。"""
+        return nn.BatchNorm2d(self.descriptor_dim, affine=affine)
 
     @staticmethod
     def _conv_block(in_channels: int, out_channels: int, stride: int) -> nn.Sequential:
@@ -86,14 +106,15 @@ class HardNet(nn.Module):
         """按论文描述初始化参数。
 
         论文写明卷积权重使用 orthogonal 初始化，gain=0.6，bias=0.01。
-        当前卷积层 bias=False，因此 bias 分支主要是给未来改结构时兜底。
+        新增的 Linear 采用相同的权重初始化；当前卷积和 Linear bias=False，
+        因此 bias 分支主要是给未来改结构时兜底。
         """
         for module in self.modules():
-            if isinstance(module, nn.Conv2d):
+            if isinstance(module, (nn.Conv2d, nn.Linear)):
                 nn.init.orthogonal_(module.weight, gain=0.6)
                 if module.bias is not None:
                     nn.init.constant_(module.bias, 0.01)
-            elif isinstance(module, nn.BatchNorm2d):
+            elif isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d)):
                 if module.weight is not None:
                     nn.init.constant_(module.weight, 1.0)
                 if module.bias is not None:
@@ -107,6 +128,114 @@ class HardNet(nn.Module):
     def forward(self, patches: torch.Tensor) -> torch.Tensor:
         """前向计算配置维度的单位长度描述子。"""
         return self.forward_features(patches).f
+
+
+class DepthwiseHeadHardNet(HardNet):
+    """保留 m0 主干，仅将完整 8×8 全局卷积分解为两层线性投影。
+
+    第一层逐通道学习完整 patch 的空间响应，第二层用 1×1 卷积混合通道。
+    两层之间不插入 BN 或激活，以保持深度可分离式线性分解形式。
+    原 m0 的完整 8×8 卷积权重不能直接装入此头部，需重新训练或单独初始化。
+    """
+
+    architecture = "hardnet_dw_head"
+    depthwise_blocks: frozenset[int] = frozenset()
+
+    def _make_feature_block(
+        self,
+        index: int,
+        in_channels: int,
+        out_channels: int,
+        stride: int,
+    ) -> nn.Sequential:
+        """将指定主干块替换为 DW→PW→原 BN→ReLU，其余块保持不变。"""
+        if index not in self.depthwise_blocks:
+            return super()._make_feature_block(index, in_channels, out_channels, stride)
+        return nn.Sequential(
+            nn.Conv2d(
+                in_channels,
+                in_channels,
+                kernel_size=3,
+                stride=stride,
+                padding=1,
+                groups=in_channels,
+                bias=False,
+            ),
+            nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+        )
+
+    def _make_global_projection(self) -> nn.Module:
+        channels = self.channels[-1]
+        return nn.Sequential(
+            nn.Conv2d(
+                channels,
+                channels,
+                kernel_size=8,
+                stride=1,
+                padding=0,
+                groups=channels,
+                bias=False,
+            ),
+            nn.Conv2d(
+                channels,
+                self.descriptor_dim,
+                kernel_size=1,
+                stride=1,
+                padding=0,
+                bias=False,
+            ),
+        )
+
+
+class DepthwiseStage2HardNet(DepthwiseHeadHardNet):
+    """第二阶段：分解 features.3、features.5 和全局描述头。"""
+
+    architecture = "hardnet_dw_stage2"
+    depthwise_blocks = frozenset({3, 5})
+
+
+class DepthwiseStage3HardNet(DepthwiseHeadHardNet):
+    """第三阶段：分解 features.1～5 和描述头，保留 features.0 普通卷积。"""
+
+    architecture = "hardnet_dw_stage3"
+    depthwise_blocks = frozenset({1, 2, 3, 4, 5})
+
+
+class GAPLinearStage1HardNet(DepthwiseHeadHardNet):
+    """方案二第一阶段：普通 m0 主干＋GAP→Flatten→Linear→BatchNorm1d。
+
+    GAP 固定平均全部空间位置，不学习位置权重；Linear 仅负责通道投影。
+    输出先保持为 [N, descriptor_dim]，与 HardNet 的 flatten/L2 输出协议兼容。
+    """
+
+    architecture = "hardnet_gap_linear_stage1"
+    depthwise_blocks = frozenset()
+
+    def _make_global_projection(self) -> nn.Module:
+        return nn.Sequential(
+            nn.AdaptiveAvgPool2d(output_size=1),
+            nn.Flatten(start_dim=1),
+            nn.Linear(self.channels[-1], self.descriptor_dim, bias=False),
+        )
+
+    def _make_final_batch_norm(self, affine: bool) -> nn.Module:
+        return nn.BatchNorm1d(self.descriptor_dim, affine=affine)
+
+
+class GAPLinearStage2HardNet(GAPLinearStage1HardNet):
+    """方案二第二阶段：分解 features.3、features.5，描述头使用 GAP＋Linear。"""
+
+    architecture = "hardnet_gap_linear_stage2"
+    depthwise_blocks = frozenset({3, 5})
+
+
+class GAPLinearStage3HardNet(GAPLinearStage1HardNet):
+    """方案二第三阶段：分解 features.1～5，保留 features.0，头部使用 GAP＋Linear。"""
+
+    architecture = "hardnet_gap_linear_stage3"
+    depthwise_blocks = frozenset({1, 2, 3, 4, 5})
 
 
 class PlainSpatialL(HardNet):
@@ -320,6 +449,20 @@ class MobileHardNet(nn.Module):
 _MODEL_ARCHITECTURE_ALIASES = {
     "hardnet": "hardnet",
     "l2net": "hardnet",
+    "hardnet_dw_head": "hardnet_dw_head",
+    "hardnet_depthwise_head": "hardnet_dw_head",
+    "m0_dw_head": "hardnet_dw_head",
+    "hardnet_dw_stage2": "hardnet_dw_stage2",
+    "m0_dw_stage2": "hardnet_dw_stage2",
+    "hardnet_dw_stage3": "hardnet_dw_stage3",
+    "m0_dw_stage3": "hardnet_dw_stage3",
+    "hardnet_gap_linear": "hardnet_gap_linear_stage1",
+    "hardnet_gap_linear_stage1": "hardnet_gap_linear_stage1",
+    "m0_gap_linear_stage1": "hardnet_gap_linear_stage1",
+    "hardnet_gap_linear_stage2": "hardnet_gap_linear_stage2",
+    "m0_gap_linear_stage2": "hardnet_gap_linear_stage2",
+    "hardnet_gap_linear_stage3": "hardnet_gap_linear_stage3",
+    "m0_gap_linear_stage3": "hardnet_gap_linear_stage3",
     "mobile_hardnet": "mobile_hardnet",
     "mobilehardnet": "mobile_hardnet",
     "mobilenet_v2": "mobile_hardnet",
@@ -372,6 +515,18 @@ def build_descriptor_model(model_config: Mapping[str, Any] | None = None) -> nn.
     }
     if architecture == "hardnet":
         return HardNet(**options)
+    if architecture == "hardnet_dw_head":
+        return DepthwiseHeadHardNet(**options)
+    if architecture == "hardnet_dw_stage2":
+        return DepthwiseStage2HardNet(**options)
+    if architecture == "hardnet_dw_stage3":
+        return DepthwiseStage3HardNet(**options)
+    if architecture == "hardnet_gap_linear_stage1":
+        return GAPLinearStage1HardNet(**options)
+    if architecture == "hardnet_gap_linear_stage2":
+        return GAPLinearStage2HardNet(**options)
+    if architecture == "hardnet_gap_linear_stage3":
+        return GAPLinearStage3HardNet(**options)
     if architecture == "plain_spatial_l":
         return PlainSpatialL(**options)
     return MobileHardNet(**options)

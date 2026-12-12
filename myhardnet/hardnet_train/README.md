@@ -22,6 +22,8 @@
 - `optim.py`：SGD/AdamW 工厂与 decay/no-decay 参数分组。
 - `train.py`：训练主入口，负责配置解析、训练、固定验证、checkpoint 和 metrics 输出。
 - `config.yaml`：浮点描述子的正式训练配置，默认训练 256 维 MobileHardNet。
+- `config_m0_dw_head_256.yaml`、`config_m0_dw_stage2_256.yaml`、`config_m0_dw_stage3_256.yaml`：三种 m0 Depthwise 浮点训练配置。
+- `config_m0_gap_linear_stage1_256.yaml`、`config_m0_gap_linear_stage2_256.yaml`、`config_m0_gap_linear_stage3_256.yaml`：三种 m0 GAP+Linear 浮点训练配置。
 - `smoke_config.yaml`：快速自检配置，只跑极少 step。
 
 ## 输出文件
@@ -115,6 +117,26 @@ python -m hardnet_train.train --config hardnet_train/config_m0_dw_stage3_256.yam
 ```
 
 每个配置继承当前 m0 对照配方：100 epochs、每轮 1000 steps、batch 256、SGD+Nesterov、seed 42、在线增强和固定候选池验证。各模型独立保存 `best.pt`、`last.pt`、`metrics.csv`、`resolved_config.json` 及模型结构报告。需要快速检查时，可在相应命令后增加 `--smoke-test --no-plot`；这只验证短流程，不代表精度结果。
+
+## m0 GAP+Linear 三种浮点结构
+
+三种结构将最终 8×8 空间卷积替换为 `AdaptiveAvgPool2d(1) → Flatten → Linear(128, 256) → BatchNorm1d`。stage2、stage3再按阶段把指定主干块替换为 depthwise-separable 卷积。参数和 MACs 来自对应模型结构报告；MACs 不等于实际设备延迟。
+
+| 配置 | `model.architecture` | 主干结构 | 参数量 | MACs/patch | 自动输出目录 |
+| --- | --- | --- | ---: | ---: | --- |
+| `config_m0_gap_linear_stage1_256.yaml` | `hardnet_gap_linear_stage1` | 普通 m0 主干 | 319,648 | 38,076,416 | `outputs/models/hardnet_train_hardnet_gap_linear_stage1_256_fixed_candidate_pool_v3` |
+| `config_m0_gap_linear_stage2_256.yaml` | `hardnet_gap_linear_stage2` | `features.3`、`features.5` 使用 depthwise-separable 卷积 | 157,536 | 21,520,384 | `outputs/models/hardnet_train_hardnet_gap_linear_stage2_256_fixed_candidate_pool_v3` |
+| `config_m0_gap_linear_stage3_256.yaml` | `hardnet_gap_linear_stage3` | 保留 `features.0` 普通卷积，`features.1`–`features.5` 使用 depthwise-separable 卷积 | 68,576 | 5,148,672 | `outputs/models/hardnet_train_hardnet_gap_linear_stage3_256_fixed_candidate_pool_v3` |
+
+从 `myhardnet` 目录启动：
+
+```powershell
+python -m hardnet_train.train --config hardnet_train/config_m0_gap_linear_stage1_256.yaml
+python -m hardnet_train.train --config hardnet_train/config_m0_gap_linear_stage2_256.yaml
+python -m hardnet_train.train --config hardnet_train/config_m0_gap_linear_stage3_256.yaml
+```
+
+各配置固定输出 256 维 L2 单位描述子，设备设为 `auto`：可用 CUDA 时使用 CUDA，否则使用 CPU。每个配置使用独立输出目录，并继承 m0 的数据、损失、优化器和训练预算；需要检查流程时，在对应命令后加 `--smoke-test --no-plot`。
 
 ## 训练在线增强
 

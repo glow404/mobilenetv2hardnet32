@@ -104,8 +104,10 @@ def score_query_against_identity(
     config: dict[str, Any],
     template_cache: dict[str, dict[str, Any]],
     descriptor_source: str = "hardnet",
+    *,
+    allow_early_stop: bool = True,
 ) -> dict[str, Any]:
-    """按身份融合规则匹配；max 类融合在 query 实际阈值达到时早停。"""
+    """按身份融合规则匹配；默认达到 query 实际阈值时早停。"""
 
     identity_started = time.perf_counter()
     paths = [str(path) for path in identity.get("template_paths", [])]
@@ -175,7 +177,7 @@ def score_query_against_identity(
             best_index = index
 
         # 最大值类融合下，首个达到 query 动态阈值的模板足以确定接受结论。
-        if float(result.get("score", 0.0)) >= _identity_acceptance_threshold(
+        if allow_early_stop and float(result.get("score", 0.0)) >= _identity_acceptance_threshold(
             result, config
         ):
             best_index = index
@@ -209,6 +211,10 @@ def score_query_against_identity(
         "best_template_image_path": str(best_template.get("image_path", "")),
         "best_affine_matrix": best.get("affine_matrix"),
         "num_templates": len(paths),
+        "num_templates_compared": len(results),
+        "templates_with_ransac_attempted": sum(
+            float(item.get("ransac_ms", 0.0)) > 0.0 for item in results
+        ),
         "best_image_score": float(best.get("score", 0.0)),
         "best_quality_score": float(best.get("quality_score", 0.0)),
         **{field: best.get(field, "") for field in QUALITY_RESULT_FIELDS},

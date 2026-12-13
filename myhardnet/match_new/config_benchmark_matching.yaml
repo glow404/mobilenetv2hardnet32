@@ -1,0 +1,48 @@
+# 本文件只控制测试，不会改写原匹配配置。
+base_config: config_match_new.yaml
+
+benchmark:
+  # 未设置时，继承 base_config 的 output.output_dir；每次另建子目录。
+  # output_dir: ../outputs/memory_benchmark
+  modes: [end_to_end]     # 可改为 [end_to_end, match_only]
+  repeats: 3              # 每张查询图在耗时轮、RSS 轮各重复 3 次
+  warmup_repeats: 2       # 每轮先遍历抽样清单 2 次，包括该进程的首个请求
+  sample_interval_ms: 1   # RSS 目标采样间隔；报告会记录实际最大间隔
+  opencv_num_threads: 1   # 所有组合固定；用于控制抽样基准的可比性
+  max_delta_rss_bytes: 30000000  # 稳态单请求最大观测增量的参考门槛
+  max_mean_request_ms: 100       # 完整识别样本平均耗时的参考门槛
+
+workload:
+  seed: 42
+  genuine_queries: 5      # 本人：指定注册身份的未注册图
+  impostor_queries: 5     # 非本人：其他身份的图
+  force_full_scan: true   # 比完指定身份全部注册模板，仍使用原阈值判定
+
+variants:
+  - id: base
+    overrides: {}
+
+  - id: ort_b64_t28
+    overrides:
+      model:
+        inference_backend: onnxruntime
+        batch_size: 64
+        fixed_inference_batch_size: 0
+        backend_num_threads: 28
+
+  - id: ort_b64_t8
+    overrides:
+      model:
+        inference_backend: onnxruntime
+        batch_size: 64
+        fixed_inference_batch_size: 0
+        backend_num_threads: 8
+
+  # 换模型时用相同注册图和 query，但会为它重新建模板。路径相对 base_config 所在目录。
+  # - id: other_model
+  #   overrides:
+  #     model:
+  #       checkpoint: ../models/对应目录/best.pt
+  #       batch_size: 64
+  #       fixed_inference_batch_size: 0
+  #       backend_num_threads: 8

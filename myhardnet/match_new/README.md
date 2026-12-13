@@ -12,6 +12,22 @@ conda activate hardnet-cuda
 常调实验参数集中在 `match_new/config_match_tuning.yaml`；主配置通过
 `extends` 自动继承，运行命令和 `--config` 路径无需修改。
 
+## 随机 1:1 运行时间与内存基准
+
+在 `myhardnet` 目录运行。采集 RSS 需要 `psutil`，默认 ONNX Runtime 后端还需要 `onnxruntime` 和 `onnx`（首次导出时）。
+
+```powershell
+python -m pip install psutil onnxruntime onnx
+python match_new/benchmark_matching.py
+python match_new/benchmark_matching.py --benchmark-config match_new/config_benchmark_matching.yaml
+```
+
+第一条测试命令使用主配置及默认抽样参数。带 `--benchmark-config` 的命令按示例依次测原配置、batch 64 / ORT 28 线程、batch 64 / ORT 8 线程，也可以在 `variants` 覆盖 checkpoint 或其他算法参数。`--config` 可换识别配置，`--image-root` 可换数据集，`--output-dir` 可换报告根目录。报告路径优先级为命令行、测试 YAML 的 `benchmark.output_dir`、识别配置的 `output.output_dir`。测试 YAML 的相对输出路径以它所在目录为准，模型等算法路径以识别配置所在目录为准。
+
+默认按源配置的注册规则选一个目标身份（当前 40 张注册图），随机抽 5 张留出的本人查询和 5 张非本人查询，每张正式重复 3 次。配置间复用相同图像清单，各组合独立生成模板。时间和内存分别在新进程测量，默认每轮预热遍历查询清单 2 次，随后测 30 次。默认完整扫描本身份的注册模板并按原阈值判定。身份留出图片不足时，可以降低测试配置中的查询数。需要测纯匹配时在 `modes` 加入 `match_only`；该轮预载 query 和注册模板，测量进程不加载模型。
+
+报告保存在输出根目录的 `memory_benchmark_*` 子目录。打开 `报告.md` 查看中文指标释义、阶段计时和 RSS 概览。`summary.csv` 汇总各组，`requests.jsonl` 记录逐请求数据，`run.json` 保存抽样清单、参数、运行环境、checkpoint 哈希和字段字典。各工作进程日志用于诊断失败。完整识别从已解码灰度图开始；RSS 同时报预热基线、首请求峰值、稳态绝对峰值和增量，内存报告为 CPU 进程采样结果。
+
 ## 前端输出接入
 
 当前常调配置已经连接 `data/output_v8/04_denoise` 的最终图像、`05_mask` 的

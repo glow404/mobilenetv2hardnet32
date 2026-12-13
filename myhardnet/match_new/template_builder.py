@@ -12,6 +12,7 @@ import random
 import sys
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -266,8 +267,13 @@ def build_hardnet_template_from_image(
     hardnet: HardNetDescriptor,
     sift: cv2.SIFT,
     config: dict[str, Any],
+    *,
+    image: np.ndarray | None = None,
+    on_stage: Callable[[str], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """从一张原始图像构建查询或注册模板，并记录各阶段耗时。
+
+    传入已解码灰度图时不再读取原图；on_stage 用于标记内存采样阶段。
 
     返回值中的第一项是可直接参与匹配的内存模板；第二项包含图像读取、SIFT
     关键点检测、局部块提取、HardNet 描述子推理及总耗时。批量评估流程会先
@@ -280,11 +286,16 @@ def build_hardnet_template_from_image(
         row = attach_frontend_metadata([row], config)[0]
     frontend_metadata_ms = (time.perf_counter() - started) * 1000.0
     started = time.perf_counter()
-    image = imread_grayscale(row["image_path"])
-    image_read_ms = (time.perf_counter() - started) * 1000.0
     if image is None:
-        raise FileNotFoundError(row["image_path"])
+        image = imread_grayscale(row["image_path"])
+        image_read_ms = (time.perf_counter() - started) * 1000.0
+        if image is None:
+            raise FileNotFoundError(row["image_path"])
+    else:
+        image_read_ms = 0.0
 
+    if on_stage is not None:
+        on_stage("sift")
     started = time.perf_counter()
     mask, mask_signature = load_frontend_mask(row, image.shape, config)
     # 前端掩码读取属于前端预处理，不计入模板构建阶段统计。
@@ -302,6 +313,8 @@ def build_hardnet_template_from_image(
     keypoint_filter_ms = (time.perf_counter() - started) * 1000.0
     sift_ms = sift_keypoint_detection_ms + keypoint_filter_ms
 
+    if on_stage is not None:
+        on_stage("patch")
     patch_cfg = dict(config.get("patch", {}))
     started = time.perf_counter()
     selected_keypoints, patches, _selected_indices = extract_keypoint_patches(
@@ -314,6 +327,8 @@ def build_hardnet_template_from_image(
     )
     patch_extract_ms = (time.perf_counter() - started) * 1000.0
 
+    if on_stage is not None:
+        on_stage("hardnet")
     started = time.perf_counter()
     hardnet_descriptors, inference_timings = hardnet.describe_with_timing(patches)
     hardnet_ms = (time.perf_counter() - started) * 1000.0
@@ -324,6 +339,8 @@ def build_hardnet_template_from_image(
     if hardnet_descriptors.shape[0] != len(selected_keypoints):
         raise ValueError("descriptor/keypoint alignment failed")
 
+    if on_stage is not None:
+        on_stage("assembly")
     started = time.perf_counter()
     template = hardnet_template_payload(
         row,

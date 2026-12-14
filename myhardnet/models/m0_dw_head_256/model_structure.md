@@ -23,40 +23,40 @@ DepthwiseHeadHardNet(
   (features): Sequential(
     (0): Sequential(
       (0): Conv2d(1, 32, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False)
-      (1): BatchNorm2d(32, eps=1e-05, momentum=0.1, affine=True, bias=True, track_running_stats=True)
+      (1): BatchNorm2d(32, eps=1e-05, momentum=0.1, affine=True, track_running_stats=True)
       (2): ReLU(inplace=True)
     )
     (1): Sequential(
       (0): Conv2d(32, 32, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False)
-      (1): BatchNorm2d(32, eps=1e-05, momentum=0.1, affine=True, bias=True, track_running_stats=True)
+      (1): BatchNorm2d(32, eps=1e-05, momentum=0.1, affine=True, track_running_stats=True)
       (2): ReLU(inplace=True)
     )
     (2): Sequential(
       (0): Conv2d(32, 64, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1), bias=False)
-      (1): BatchNorm2d(64, eps=1e-05, momentum=0.1, affine=True, bias=True, track_running_stats=True)
+      (1): BatchNorm2d(64, eps=1e-05, momentum=0.1, affine=True, track_running_stats=True)
       (2): ReLU(inplace=True)
     )
     (3): Sequential(
       (0): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False)
-      (1): BatchNorm2d(64, eps=1e-05, momentum=0.1, affine=True, bias=True, track_running_stats=True)
+      (1): BatchNorm2d(64, eps=1e-05, momentum=0.1, affine=True, track_running_stats=True)
       (2): ReLU(inplace=True)
     )
     (4): Sequential(
       (0): Conv2d(64, 128, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1), bias=False)
-      (1): BatchNorm2d(128, eps=1e-05, momentum=0.1, affine=True, bias=True, track_running_stats=True)
+      (1): BatchNorm2d(128, eps=1e-05, momentum=0.1, affine=True, track_running_stats=True)
       (2): ReLU(inplace=True)
     )
     (5): Sequential(
       (0): Conv2d(128, 128, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False)
-      (1): BatchNorm2d(128, eps=1e-05, momentum=0.1, affine=True, bias=True, track_running_stats=True)
+      (1): BatchNorm2d(128, eps=1e-05, momentum=0.1, affine=True, track_running_stats=True)
       (2): ReLU(inplace=True)
     )
-    (6): Dropout(p=0.12, inplace=False)
+    (6): Dropout(p=0.15, inplace=False)
     (7): Sequential(
       (0): Conv2d(128, 128, kernel_size=(8, 8), stride=(1, 1), groups=128, bias=False)
       (1): Conv2d(128, 256, kernel_size=(1, 1), stride=(1, 1), bias=False)
     )
-    (8): BatchNorm2d(256, eps=1e-05, momentum=0.1, affine=False, bias=False, track_running_stats=True)
+    (8): BatchNorm2d(256, eps=1e-05, momentum=0.1, affine=False, track_running_stats=True)
   )
 )
 ```
@@ -83,7 +83,7 @@ DepthwiseHeadHardNet(
 | 16 | `features.5.0` | Conv2d | `[1,128,8,8]` | `[1,128,8,8]` | 局部空间特征提取；Conv 128→128，kernel=3×3，stride=1×1，dilation=1×1，groups=1 | 147,456 | 147,456 | 9,437,184 | 18,874,368 |
 | 17 | `features.5.1` | BatchNorm2d | `[1,128,8,8]` | `[1,128,8,8]` | 批归一化，稳定特征分布；affine=True | 256 | 256 | — | — |
 | 18 | `features.5.2` | ReLU | `[1,128,8,8]` | `[1,128,8,8]` | ReLU 非线性激活 | 0 | 0 | — | — |
-| 19 | `features.6` | Dropout | `[1,128,8,8]` | `[1,128,8,8]` | 训练时随机失活，p=0.12 | 0 | 0 | — | — |
+| 19 | `features.6` | Dropout | `[1,128,8,8]` | `[1,128,8,8]` | 训练时随机失活，p=0.15 | 0 | 0 | — | — |
 | 20 | `features.7.0` | Conv2d | `[1,128,8,8]` | `[1,128,1,1]` | 逐通道空间特征提取；Conv 128→128，kernel=8×8，stride=1×1，dilation=1×1，groups=128 | 8,192 | 8,192 | 8,192 | 16,384 |
 | 21 | `features.7.1` | Conv2d | `[1,128,1,1]` | `[1,256,1,1]` | 通道投影与融合；Conv 128→256，kernel=1×1，stride=1×1，dilation=1×1，groups=1 | 32,768 | 32,768 | 32,768 | 65,536 |
 | 22 | `features.8` | BatchNorm2d | `[1,256,1,1]` | `[1,256,1,1]` | 批归一化，稳定特征分布；affine=False | 0 | 0 | — | — |

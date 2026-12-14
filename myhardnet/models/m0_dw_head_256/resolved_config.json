@@ -1,13 +1,13 @@
 {
   "seed": 42,
-  "output_dir": "../outputs/models/hardnet_train_hardnet_dw_head_256_fixed_candidate_pool_v3",
+  "output_dir": "../models/m0_dw_head_256",
   "data": {
     "train_csv": "../datasets/pair_build/train1/train_pairs.csv",
     "val_csv": "../datasets/pair_build/train1/val_pairs.csv",
     "normalize": true,
     "train_augmentation": {
       "enabled": true,
-      "probability": 0.7,
+      "probability": 0.8,
       "max_rotation_degrees": 5.0,
       "max_translation_pixels": 1.0,
       "scale_jitter": 0.03,
@@ -30,7 +30,7 @@
   "model": {
     "architecture": "hardnet_dw_head",
     "descriptor_dim": 256,
-    "dropout": 0.12,
+    "dropout": 0.15,
     "final_bn_affine": false
   },
   "training": {
@@ -39,7 +39,7 @@
     "channels_last": true,
     "cudnn_benchmark": false,
     "allow_tf32": true,
-    "epochs": 100,
+    "epochs": 60,
     "steps_per_epoch": 1000,
     "batch_size": 256,
     "fingers_per_batch": 28,
@@ -53,8 +53,8 @@
     "positive_tail_p95_target": 0.6,
     "positive_tail_p99_target": 0.8,
     "margin": 0.9,
-    "early_stop_patience": 0,
-    "early_stop_min_relative_improvement": 0.002,
+    "early_stop_patience": 15,
+    "early_stop_min_relative_improvement": 0.0005,
     "scheduler": "warmup_cosine",
     "warmup_epochs": 3,
     "eta_min": 0.0001,
@@ -68,20 +68,21 @@
     "batch_size": 32
   },
   "checkpoint_selection": {
-    "strategy": "matching_composite_v1",
+    "strategy": "matching_composite_v2",
     "weights": {
-      "loss": 0.3,
-      "distance_gap": 0.2,
-      "fpr_at_tpr95": 0.35,
-      "pos_p95": 0.15
+      "loss": 0.15,
+      "distance_gap": 0.15,
+      "fpr_at_tpr95": 0.25,
+      "pos_p95": 0.15,
+      "tpr_at_fpr_1e_4": 0.3
     }
   },
   "optimizer": {
     "name": "sgd",
-    "lr": 0.08,
+    "lr": 0.06,
     "momentum": 0.9,
     "nesterov": true,
-    "weight_decay": 0.0001,
+    "weight_decay": 0.0005,
     "betas": [
       0.9,
       0.999

@@ -3,8 +3,8 @@
 # 与m0使用相同主干；只将完整8x8描述头分解为depthwise空间卷积和1x1通道投影。
 
 seed: 42
-# 按架构和维度生成独立输出目录，避免覆盖其他实验。
-output_dir: auto
+# 新评分与旧分数不可直接比较，单独保存这次实验。
+output_dir: ../outputs/models/m0_dw_head_256_v2
 
 data:
   train_csv: ../datasets/pair_build/train1/train_pairs.csv
@@ -14,8 +14,8 @@ data:
   # patch 已按关键点方向对齐，因此几何扰动保持轻微，不使用翻转或大角度旋转。
   train_augmentation:
     enabled: true
-    # 30% patch 保持原样，70% 执行下列随机扰动。
-    probability: 0.70
+    # 20% patch 保持原样，80% 执行下列随机扰动。
+    probability: 0.80
     max_rotation_degrees: 5.0
     max_translation_pixels: 1.0
     scale_jitter: 0.03
@@ -40,7 +40,7 @@ model:
   # m0的六层普通卷积主干，描述头使用8x8 depthwise卷积+1x1投影。
   architecture: hardnet_dw_head
   descriptor_dim: 256
-  dropout: 0.12
+  dropout: 0.20
   final_bn_affine: false
 
 training:
@@ -51,8 +51,8 @@ training:
   channels_last: true
   cudnn_benchmark: false  #当前批处理输入的关键点数量不固定，每次搜索最优卷积算法花的时间很长。
   allow_tf32: true
-  # 允许长程训练并保留 last.pt 续训；当前固定协议可用于稳定观察过拟合拐点。
-  epochs: 100
+  # 余弦学习率调度按 50 轮计算。
+  epochs: 50
   steps_per_epoch: 1000
   # 单手指点数不足会从已选样本重复采样补齐；整个 batch 仍不足则丢弃。伪负样本由 point_group 屏蔽。
   batch_size: 256
@@ -78,9 +78,9 @@ training:
   positive_tail_p99_target: 0.80
   # 保留m0源实验的margin=0.9；调整margin需另开目录做对照。
   margin: 0.9
-  # 长训练先禁用早停；需要时可命令行设置 --early-stop-patience。
-  early_stop_patience: 0
-  early_stop_min_relative_improvement: 0.002
+  # 监控 v2 综合分数，连续 15 轮没有达到相对改善阈值时早停。
+  early_stop_patience: 15
+  early_stop_min_relative_improvement: 0.0005
   scheduler: warmup_cosine
   warmup_epochs: 3
   eta_min: 0.0001
@@ -101,26 +101,25 @@ validation:
 # 再按以下权重求和：score = sum(normalized_weight_i * component_i)。
 # 非负权重会按总和自动归一化，但权重总和必须大于 0。
 checkpoint_selection:
-  strategy: matching_composite_v1
+  strategy: matching_composite_v2
   weights:
-    # 完整验证损失（加权 top-k 和正样本尾部项）：1 - clamp(val_loss / (2 + margin), 0, 1)。
-    loss: 0.30
-    # 完整合法候选池均值间隔：clamp((val_neg_mean - val_pos_mean) / 2, 0, 1)。
-    distance_gap: 0.20
-    # 完整合法候选池误接受：1 - clamp(val_fpr_at_tpr95, 0, 1)。
-    fpr_at_tpr95: 0.35
-    # 正样本尾部距离：1 - clamp(val_pos_p95 / 2, 0, 1)。
+    loss: 0.15
+    distance_gap: 0.15
+    # FPR 按对数归一化，1e-4 及以下满分，1e-2 及以上为零。
+    fpr_at_tpr95: 0.25
     pos_p95: 0.15
+    # 直接使用 FPR <= 1e-4 时可达到的最高 TPR。
+    tpr_at_fpr_1e_4: 0.30
 
 optimizer:
   # 默认使用 SGD + Nesterov。切换为 adamw 时也要显式设置对应学习率，
   # 不会静默改写 lr，确保 resolved_config 能准确记录实验变量。
   name: sgd
-  lr: 0.08
+  lr: 0.06
   momentum: 0.9
   nesterov: true
   # 仅 Conv/Linear 权重衰减；BatchNorm 参数和所有 bias 固定为 no-decay。
-  weight_decay: 0.0001
+  weight_decay: 0.0005
   # 仅 AdamW 使用。
   betas: [0.9, 0.999]
   eps: 1.0e-8

@@ -11,7 +11,7 @@
 - `data.py`：CSV 数据集、轻量在线增强、坐标契约、PIL patch 读取、union-find 物理点分组和训练 batch sampler。
 - `negative_sampling.py`：空间近邻规则，供训练和验证共同使用；验证指标不按同指/跨指拆分。
 - `validation.py`：固定验证 batch 计划；batch 构造、候选掩码和 top-k 规则与训练共用。
-- `checkpoint_selection.py`：把验证 loss、平均距离间隔、误接受和正样本 p95 合成为 best checkpoint 分数。
+- `checkpoint_selection.py`：把验证 loss、平均距离间隔、误接受、正样本 p95 和可选的低误报区召回合成为 best checkpoint 分数。
 - `binary_model.py`：浮点 teacher、residual hash head、STE 量化和 bit packing 契约。
 - `binary_loss.py`：二值排序、teacher 关系保持、正样本一致性、量化、bit balance 和去相关组合损失。
 - `binary_validation.py`：固定验证计划上的归一化 Hamming 距离和 bit 分布指标。
@@ -57,7 +57,7 @@ MACs，因此该统计适合做模型间统一比较，但不代表设备上的�
 - `val_pos_p95`、`val_neg_p01`
 - `val_fpr_at_tpr95`
 - `val_tpr_at_fpr_1e_4`
-- `val_checkpoint_selection_score`：只综合 `val_loss`、`val_neg_mean - val_pos_mean`、`val_fpr_at_tpr95` 和 `val_pos_p95`，越高越好。
+- `val_checkpoint_selection_score`：由配置策略综合验证损失、平均距离间隔和正样本 P95；`matching_composite_v2` 还加入对数尺度的 `val_fpr_at_tpr95` 与 `val_tpr_at_fpr_1e_4`，越高越好。
 - `val_valid_anchor_count`：当前固定计划中至少存在一个合法负样本的 anchor 数量。
 - `val_skipped_anchor_count`：当前 batch 内完全没有合法负样本、因此未参与 loss/ROC 的 anchor 数量。
 - `lr`
@@ -100,11 +100,11 @@ model:
 
 ## m0 Depthwise 三种浮点结构
 
-三种结构均使用 32×32 输入、256 维 L2 单位描述子以及同一份训练数据、采样、损失和优化器配置。结构复杂度来自对应 `model_structure.md` 报告；MACs 统计 Conv/Linear，不代表实际设备延迟。
+三种结构均使用 32×32 输入、256 维 L2 单位描述子以及同一份训练数据、采样和损失定义；具体训练参数以各 YAML 配置为准。结构复杂度来自对应 `model_structure.md` 报告；MACs 统计 Conv/Linear，不代表实际设备延迟。
 
 | 配置 | `model.architecture` | 结构差异 | 参数量 | MACs/patch | 自动输出目录 |
 | --- | --- | --- | ---: | ---: | --- |
-| `config_m0_dw_head_256.yaml` | `hardnet_dw_head` | 保留 m0 主干，只把完整 8×8 描述卷积分解为 depthwise 空间卷积和 1×1 通道投影 | 327,840 | 38,084,608 | `outputs/models/hardnet_train_hardnet_dw_head_256_fixed_candidate_pool_v3` |
+| `config_m0_dw_head_256.yaml` | `hardnet_dw_head` | 保留 m0 主干，只把完整 8×8 描述卷积分解为 depthwise 空间卷积和 1×1 通道投影 | 327,840 | 38,084,608 | `outputs/models/m0_dw_head_256_v2` |
 | `config_m0_dw_stage2_256.yaml` | `hardnet_dw_stage2` | 另将 `features.3`、`features.5` 换为 depthwise-separable 卷积 | 165,728 | 21,528,576 | `outputs/models/hardnet_train_hardnet_dw_stage2_256_fixed_candidate_pool_v3` |
 | `config_m0_dw_stage3_256.yaml` | `hardnet_dw_stage3` | 保留 `features.0` 普通卷积，将 `features.1`–`features.5` 和描述头换为 depthwise-separable 结构 | 76,768 | 5,156,864 | `outputs/models/hardnet_train_hardnet_dw_stage3_256_fixed_candidate_pool_v3` |
 
@@ -116,7 +116,7 @@ python -m hardnet_train.train --config hardnet_train/config_m0_dw_stage2_256.yam
 python -m hardnet_train.train --config hardnet_train/config_m0_dw_stage3_256.yaml
 ```
 
-每个配置继承当前 m0 对照配方：100 epochs、每轮 1000 steps、batch 256、SGD+Nesterov、seed 42、在线增强和固定候选池验证。各模型独立保存 `best.pt`、`last.pt`、`metrics.csv`、`resolved_config.json` 及模型结构报告。需要快速检查时，可在相应命令后增加 `--smoke-test --no-plot`；这只验证短流程，不代表精度结果。
+stage2、stage3 使用 100 epochs、每轮 1000 steps、batch 256、SGD+Nesterov、seed 42、在线增强和固定候选池验证。`config_m0_dw_head_256.yaml` 是针对已完成的 dw-head 实验调整后的 v2 配方：50 epochs、lr=0.06、weight decay=0.0005、dropout=0.20、增强概率=0.85，并启用 15 epoch 早停。它写入独立的 `outputs/models/m0_dw_head_256_v2` 目录，避免覆盖旧结果。v2 评分同时考虑完整验证损失、平均距离间隔、对数尺度 FPR@TPR95、正样本 P95 和 TPR@FPR1e-4；除 `best.pt` 外还保存 `best_fpr.pt` 与 `best_tpr.pt`。所有指标保存在 `metrics.csv`。需要快速检查时，可在相应命令后增加 `--smoke-test --no-plot`；这只验证短流程，不代表精度结果。
 
 ## m0 GAP+Linear 三种浮点结构
 

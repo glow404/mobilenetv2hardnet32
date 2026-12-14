@@ -20,6 +20,19 @@ DEFAULT_CHECKPOINT_SELECTION = {
 }
 
 
+MATCHING_V2 = "matching_composite_v2"
+_SELECTION_WEIGHTS = {
+    DEFAULT_CHECKPOINT_SELECTION["strategy"]: DEFAULT_CHECKPOINT_SELECTION["weights"],
+    MATCHING_V2: {
+        "loss": 0.15,
+        "distance_gap": 0.15,
+        "fpr_at_tpr95": 0.25,
+        "pos_p95": 0.15,
+        "tpr_at_fpr_1e_4": 0.30,
+    },
+}
+
+
 def normalize_checkpoint_selection_config(
     value: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
@@ -27,15 +40,16 @@ def normalize_checkpoint_selection_config(
 
     raw = value if isinstance(value, Mapping) else {}
     strategy = str(raw.get("strategy", DEFAULT_CHECKPOINT_SELECTION["strategy"])).strip().lower()
-    if strategy != "matching_composite_v1":
+    if strategy not in _SELECTION_WEIGHTS:
         raise ValueError(
             "Unsupported checkpoint_selection.strategy: "
-            f"{strategy!r}. Expected 'matching_composite_v1'."
+            f"{strategy!r}. Expected one of {sorted(_SELECTION_WEIGHTS)}."
         )
+    defaults = _SELECTION_WEIGHTS[strategy]
     raw_weights = raw.get("weights", {})
     if not isinstance(raw_weights, Mapping):
         raise ValueError("checkpoint_selection.weights must be a mapping.")
-    expected_weight_names = set(DEFAULT_CHECKPOINT_SELECTION["weights"])
+    expected_weight_names = set(defaults)
     unknown_weight_names = sorted(set(raw_weights) - expected_weight_names)
     if unknown_weight_names:
         raise ValueError(
@@ -45,7 +59,7 @@ def normalize_checkpoint_selection_config(
         )
     weights = {
         name: float(raw_weights.get(name, default))
-        for name, default in DEFAULT_CHECKPOINT_SELECTION["weights"].items()
+        for name, default in defaults.items()
     }
     if any(not math.isfinite(weight) or weight < 0.0 for weight in weights.values()):
         raise ValueError("checkpoint_selection weights must be finite and non-negative.")
@@ -89,11 +103,21 @@ def _validation_margin(
     return margin
 
 
+def _log_scaled_fpr_component(fpr: float | None) -> float:
+    """把 FPR 在 [1e-4, 1e-2] 的对数区间映射到 [1, 0]。"""
+
+    if fpr is None or fpr <= 1e-4:
+        return 1.0 if fpr is not None else 0.0
+    if fpr >= 1e-2:
+        return 0.0
+    return 1.0 - (math.log10(fpr) + 4.0) / 2.0
+
+
 def checkpoint_selection_metrics(
     validation_metrics: Mapping[str, Any],
     config: Mapping[str, Any] | None = None,
 ) -> dict[str, float]:
-    """由四项总体验证指标生成唯一的、越高越好的 checkpoint 分数。"""
+    """由验证指标生成匹配导向的越高越好 checkpoint 分数。"""
 
     selection_config = normalize_checkpoint_selection_config(
         config.get("checkpoint_selection") if isinstance(config, Mapping) else None
@@ -115,6 +139,7 @@ def checkpoint_selection_metrics(
     )
     fpr = _finite_metric(validation_metrics, "fpr_at_tpr95")
     positive_p95 = _finite_metric(validation_metrics, "pos_p95")
+    tpr_at_low_fpr = _finite_metric(validation_metrics, "tpr_at_fpr_1e_4")
 
     components = {
         "loss": _unit_interval(
@@ -122,14 +147,48 @@ def checkpoint_selection_metrics(
             lower_is_better=True,
         ),
         "distance_gap": _unit_interval(distance_gap),
-        "fpr_at_tpr95": _unit_interval(fpr, lower_is_better=True),
+        "fpr_at_tpr95": (
+            _log_scaled_fpr_component(fpr)
+            if selection_config["strategy"] == MATCHING_V2
+            else _unit_interval(fpr, lower_is_better=True)
+        ),
         "pos_p95": _unit_interval(
             None if positive_p95 is None else positive_p95 / distance_cap,
             lower_is_better=True,
         ),
     }
+    if selection_config["strategy"] == MATCHING_V2:
+        components["tpr_at_fpr_1e_4"] = _unit_interval(tpr_at_low_fpr)
     score = sum(weights[name] * components[name] for name in weights)
-    return {"checkpoint_selection_score": float(score)}
+    result = {"checkpoint_selection_score": float(score)}
+    if selection_config["strategy"] == MATCHING_V2:
+        result["checkpoint_selection_fpr_component"] = components["fpr_at_tpr95"]
+        result["checkpoint_selection_tpr_component"] = components["tpr_at_fpr_1e_4"]
+    return result
+
+
+def independent_checkpoint_selection_state_from_metrics(
+    metrics_path: Path,
+) -> tuple[float, float]:
+    """从历史指标恢复最优 FPR@TPR95 和 TPR@FPR1e-4。"""
+
+    if not metrics_path.exists():
+        return float("inf"), float("-inf")
+    with metrics_path.open("r", encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    fprs: list[float] = []
+    tprs: list[float] = []
+    for row in rows:
+        try:
+            fpr = float(row["val_fpr_at_tpr95"])
+            tpr = float(row["val_tpr_at_fpr_1e_4"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(fpr):
+            fprs.append(fpr)
+        if math.isfinite(tpr):
+            tprs.append(tpr)
+    return min(fprs, default=float("inf")), max(tprs, default=float("-inf"))
 
 
 def checkpoint_selection_state_from_metrics(
@@ -153,7 +212,7 @@ def checkpoint_selection_state_from_metrics(
         raise ValueError(
             "Existing metrics.csv has no val_checkpoint_selection_score. "
             "Start a new output directory; old selection runs cannot be resumed "
-            "under matching_composite_v1."
+            "under the configured checkpoint selection strategy."
         )
     last = rows[-1]
     early_best = float(

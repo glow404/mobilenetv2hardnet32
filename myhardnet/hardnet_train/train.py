@@ -12,7 +12,9 @@
 
 输出：
     outputs/hardnet_train/
-        best.pt              固定协议 `matching_composite_v1` 综合分数最高的模型
+        best.pt              当前 checkpoint_selection 策略综合分数最高的模型
+        best_fpr.pt           FPR@TPR95 最低的模型（matching_composite_v2）
+        best_tpr.pt           TPR@FPR1e-4 最高的模型（matching_composite_v2）
         last.pt              最后一个 epoch 的模型
         metrics.csv          每个 epoch 的训练/固定验证指标
         resolved_config.json 实际使用的配置快照
@@ -46,8 +48,10 @@ import yaml
 from torch.utils.data import DataLoader
 
 from hardnet_train.checkpoint_selection import (
+    MATCHING_V2,
     checkpoint_selection_metrics,
     checkpoint_selection_state_from_metrics,
+    independent_checkpoint_selection_state_from_metrics,
     normalize_checkpoint_selection_config,
 )
 from hardnet_train.data import (
@@ -96,6 +100,7 @@ INFERENCE_UNUSED_CHECKPOINT_FIELDS = frozenset({
     "metrics",
     "checkpoint_selection_strategy",
     "checkpoint_selection_score",
+    "checkpoint_selection_kind",
     "amp_scaler",
 })
 
@@ -707,6 +712,7 @@ def save_checkpoint(
     metrics: dict[str, float],
     scaler: torch.amp.GradScaler | None = None,
     model_macs_per_patch: int | None = None,
+    selection_kind: str = "composite",
 ) -> None:
     """保存模型、优化器、配置和当前验证指标。"""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -742,6 +748,7 @@ def save_checkpoint(
             else None
         ),
         "checkpoint_selection_score": metrics.get("checkpoint_selection_score"),
+        "checkpoint_selection_kind": selection_kind,
         "config": resolved_config,
         "resolved_config": resolved_config,
     }
@@ -754,6 +761,11 @@ def finalize_checkpoints(output_dir: Path, *, include_best: bool) -> None:
     """训练正常结束后，从各自的 checkpoint 剔除顶层训练字段。"""
     best_path = output_dir / "best.pt"
     paths = [best_path] if include_best and best_path.is_file() else []
+    paths.extend(
+        path
+        for path in (output_dir / "best_fpr.pt", output_dir / "best_tpr.pt")
+        if path.is_file()
+    )
     paths.append(output_dir / "last.pt")
     staged: list[tuple[Path, Path]] = []
     with ExitStack() as cleanup:
@@ -1373,6 +1385,14 @@ def main() -> None:
         if resume_path is not None
         else (float("-inf"), float("-inf"), 0)
     )
+    use_matching_v2 = (
+        config["checkpoint_selection"]["strategy"] == MATCHING_V2
+    )
+    best_fpr, best_tpr_at_low_fpr = (
+        independent_checkpoint_selection_state_from_metrics(metrics_path)
+        if resume_path is not None and use_matching_v2
+        else (float("inf"), float("-inf"))
+    )
 
     # 只有初始化/恢复检查全部通过后才写实际配置，避免失败命令污染既有目录。
     resolved_config_path.write_text(
@@ -1426,9 +1446,16 @@ def main() -> None:
         val_metrics.update(selection_metrics)
         current_selection_score = val_metrics["checkpoint_selection_score"]
         current_fpr_at_tpr95 = val_metrics["fpr_at_tpr95"]
+        current_tpr_at_low_fpr = val_metrics["tpr_at_fpr_1e_4"]
         is_best = current_selection_score >= best_selection_score
+        is_best_fpr = use_matching_v2 and current_fpr_at_tpr95 <= best_fpr
+        is_best_tpr = use_matching_v2 and current_tpr_at_low_fpr >= best_tpr_at_low_fpr
         if is_best:
             best_selection_score = current_selection_score
+        if is_best_fpr:
+            best_fpr = current_fpr_at_tpr95
+        if is_best_tpr:
+            best_tpr_at_low_fpr = current_tpr_at_low_fpr
         save_checkpoint(
             output_dir / "last.pt",
             model,
@@ -1453,6 +1480,32 @@ def main() -> None:
                 model_macs_per_patch=model_macs_per_patch,
             )
             finalize_best = True
+        if is_best_fpr:
+            save_checkpoint(
+                output_dir / "best_fpr.pt",
+                model,
+                optimizer,
+                config,
+                epoch,
+                global_step,
+                val_metrics,
+                scaler=scaler,
+                model_macs_per_patch=model_macs_per_patch,
+                selection_kind="fpr_at_tpr95",
+            )
+        if is_best_tpr:
+            save_checkpoint(
+                output_dir / "best_tpr.pt",
+                model,
+                optimizer,
+                config,
+                epoch,
+                global_step,
+                val_metrics,
+                scaler=scaler,
+                model_macs_per_patch=model_macs_per_patch,
+                selection_kind="tpr_at_fpr_1e_4",
+            )
 
         # 综合分数越高越好；min_delta 表示相对分数提升比例。
         if early_best_selection_score == float("-inf"):
@@ -1483,6 +1536,12 @@ def main() -> None:
             "val_fpr_at_tpr95": current_fpr_at_tpr95,
             "val_tpr_at_fpr_1e_4": val_metrics["tpr_at_fpr_1e_4"],
             "val_checkpoint_selection_score": current_selection_score,
+            "val_checkpoint_selection_fpr_component": val_metrics.get(
+                "checkpoint_selection_fpr_component", ""
+            ),
+            "val_checkpoint_selection_tpr_component": val_metrics.get(
+                "checkpoint_selection_tpr_component", ""
+            ),
             "val_valid_anchor_count": int(val_metrics["valid_anchor_count"]),
             "val_skipped_anchor_count": int(val_metrics["skipped_anchor_count"]),
             "lr": train_metrics["lr"],

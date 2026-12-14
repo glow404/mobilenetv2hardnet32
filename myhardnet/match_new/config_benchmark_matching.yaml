@@ -1,4 +1,4 @@
-# 本文件只控制测试，不会改写原匹配配置。
+# 本文件只控制测试，不会改写原匹配配置。 python match_new/benchmark_matching.py
 base_config: config_match_new.yaml
 
 benchmark:

@@ -5,9 +5,8 @@
     2. 使用 PIL 加载 32x32 灰度 patch，避免训练进程同时导入 OpenCV 和
        PyTorch 时触发 Windows 上的 Intel OpenMP 冲突。
     3. 按 HardNet 论文要求返回正样本对 `(anchor, positive)`。
-    4. 针对小指纹图像实现特殊 batch 采样：
-       一个 batch 包含多个手指；每个手指在该 batch 里只选一个
-       `image_pair_id`，也就是只来自两张图，降低伪负样本概率。
+    4. 一个 batch 包含多个手指；每指默认只选一个 `image_pair_id`，
+       也可分配到多个图对，并在同一手指内优先抽取不同物理点。
     5. 使用 union-find 把跨图连通的关键点合并为同一个 `point_group`，
        训练 loss 会屏蔽同组样本，避免同一物理点被当成负样本。
 """
@@ -17,6 +16,7 @@ from __future__ import annotations
 import csv
 import math
 import random
+from array import array
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -26,7 +26,7 @@ from typing import Any, Iterator
 import numpy as np
 import torch
 from PIL import Image, ImageFilter
-from torch.utils.data import Dataset, Sampler
+from torch.utils.data import Dataset, Sampler, default_collate
 
 
 @dataclass(frozen=True)
@@ -443,6 +443,81 @@ class FingerprintPairDataset(Dataset):
         }
 
 
+class TargetCandidateCollator:
+    """按目标坐标帧共享当前 split 内已标注的额外候选。"""
+
+    def __init__(
+        self, dataset: FingerprintPairDataset, limit: int, seed: int | None
+    ) -> None:
+        if limit < 0:
+            raise ValueError("limit must be >= 0")
+        self.dataset = dataset
+        self.limit = int(limit)
+        self.seed = seed
+        self._by_frame: dict[int, array] = {}
+        if not self.limit:
+            return
+
+        # 低位区分 anchor / positive。只存紧凑的行号引用，避免 Windows
+        # spawn 时为每个 worker 复制逐点的 Python 元组、路径和坐标。
+        by_frame = defaultdict(lambda: array("I"))
+        for index, record in enumerate(dataset.records):
+            by_frame[record.anchor_coordinate_frame_group].append(index * 2)
+            by_frame[record.positive_coordinate_frame_group].append(index * 2 + 1)
+
+        # 逐帧去重以限制临时字典大小。验证时一次性固定每帧的候选优先级。
+        for frame, refs in by_frame.items():
+            unique: dict[int, int] = {}
+            for ref in refs:
+                unique.setdefault(dataset.records[ref // 2].point_group, ref)
+            candidates = array("I", unique.values())
+            if seed is not None:
+                random.Random(f"{seed}:{frame}").shuffle(candidates)
+            self._by_frame[frame] = candidates
+
+    def __call__(self, batch: list[dict[str, object]]) -> dict[str, Any]:
+        result = default_collate(batch)
+        excluded: dict[int, set[int]] = defaultdict(set)
+        for frame, group in zip(
+            result["positive_coordinate_frame_group"].tolist(), result["point_group"].tolist()
+        ):
+            excluded[frame].add(group)
+
+        patches, xy, groups, frames = [], [], [], []
+        for frame in sorted(excluded):
+            blocked = excluded[frame]
+            candidates = self._by_frame.get(frame)
+            if not candidates:
+                continue
+            if self.seed is None:
+                # 每个被排除的 group 至多占一个位置。使用 DataLoader 各 worker
+                # 自己的随机状态，只抽取填满 limit 所需的候选前缀。
+                count = min(len(candidates), self.limit + len(blocked))
+                candidates = random.sample(candidates, count)
+            remaining = self.limit
+            for ref in candidates:
+                index, positive = divmod(ref, 2)
+                record = self.dataset.records[index]
+                if record.point_group in blocked:
+                    continue
+                patches.append(self.dataset.load_patch(index, "positive" if positive else "anchor"))
+                xy.append((record.positive_x, record.positive_y) if positive
+                          else (record.anchor_x, record.anchor_y))
+                groups.append(record.point_group)
+                frames.append(frame)
+                remaining -= 1
+                if not remaining:
+                    break
+
+        result["extra_patches"] = (
+            torch.stack(patches) if patches else torch.empty((0, 1, 32, 32), dtype=torch.float32)
+        )
+        result["extra_xy"] = torch.tensor(xy, dtype=torch.float32).reshape(-1, 2)
+        result["extra_point_group"] = torch.tensor(groups, dtype=torch.long)
+        result["extra_frame_group"] = torch.tensor(frames, dtype=torch.long)
+        return result
+
+
 def build_finger_image_pair_index(
     records: list[PairRecord],
 ) -> dict[str, dict[str, list[int]]]:
@@ -508,16 +583,10 @@ def sample_unique_point_indices(
 
 
 class FingerImagePairBatchSampler(Sampler[list[int]]):
-    """按“多手指、每手指单两图组合”构造 batch。
+    """每指默认随机选一个图对，多图对时均分配额并优先选不同物理点。
 
-    采样策略：
-        1. 先随机选 `fingers_per_batch` 个手指。
-        2. 对每个手指，只随机选一个 `image_pair_id`。
-        3. 从这个两图组合中抽若干个正样本 patch 对。
-        4. 同一个 batch 内尽量不重复同一个 `point_group`。
-
-    这样做是为了配合 HardNet 的 hardest-in-batch 负样本挖掘，尽量让负样本
-    来自不同手指，而不是同一手指跨多张图的同一真实位置。
+    例如 batch_size=256、fingers_per_batch=16、image_pairs_per_finger=4
+    时，每指优先选 4 个不同图对、每图对 4 个点。
     """
 
     def __init__(
@@ -528,23 +597,37 @@ class FingerImagePairBatchSampler(Sampler[list[int]]):
         batches_per_epoch: int,
         seed: int = 42,
         drop_incomplete: bool = True,
+        image_pairs_per_finger: int = 1,
     ) -> None:
         if fingers_per_batch < 1:
             raise ValueError("fingers_per_batch must be >= 1")
         if batch_size < fingers_per_batch:
             raise ValueError("batch_size must be >= fingers_per_batch")
+        if image_pairs_per_finger < 1:
+            raise ValueError("image_pairs_per_finger must be >= 1")
+        if batch_size // fingers_per_batch < image_pairs_per_finger:
+            raise ValueError(
+                "Each finger must receive at least one positive per configured "
+                "image pair; reduce image_pairs_per_finger or fingers_per_batch."
+            )
         self.records = records
         self.batch_size = int(batch_size)
         self.fingers_per_batch = int(fingers_per_batch)
         self.batches_per_epoch = int(batches_per_epoch)
         self.seed = int(seed)
         self.drop_incomplete = bool(drop_incomplete)
+        self.image_pairs_per_finger = int(image_pairs_per_finger)
         self._iteration = 0
 
-        # 建立训练与验证共用的二级索引：
-        #   finger_id -> image_pair_id -> [dataset index]
-        # 采样时可以快速限制“每个手指只用一个两图组合”。
         self.groups = build_finger_image_pair_index(records)
+        # 只在多图对模式预计算独立物理点数，索引列表直接复用。
+        self._pair_pools: dict[str, list[tuple[int, list[int]]]] = {}
+        if self.image_pairs_per_finger > 1:
+            for finger, pairs in self.groups.items():
+                self._pair_pools[finger] = [
+                    (len({records[i].point_group for i in indices}), indices)
+                    for indices in pairs.values()
+                ]
         self.finger_ids = [
             finger for finger, image_pairs in self.groups.items() if image_pairs
         ]
@@ -563,6 +646,85 @@ class FingerImagePairBatchSampler(Sampler[list[int]]):
             raise ValueError("Sampler epoch must be >= 0.")
         self._iteration = int(epoch)
 
+    def _sample_multiple_pairs(
+        self, finger_id: str, count: int, rng: random.Random
+    ) -> list[int]:
+        pools = self._pair_pools[finger_id].copy()
+        rng.shuffle(pools)
+        quotas = allocate_finger_pair_counts(
+            count, min(self.image_pairs_per_finger, len(pools))
+        )
+        seen: set[int] = set()
+        selected_pairs: list[list[int]] = []
+        selections: list[list[int]] = []
+        for quota in quotas:
+            # 优先选能提供足够新点的图对。独立点数足够大时无需扫描记录。
+            best, best_count = 0, -1
+            for pos, (capacity, indices) in enumerate(pools):
+                if capacity <= best_count:
+                    continue
+                available = capacity
+                if seen and capacity < quota + len(seen):
+                    available = len({self.records[i].point_group for i in indices} - seen)
+                if available > best_count:
+                    best, best_count = pos, available
+                    if available >= quota:
+                        break
+
+            capacity, indices = pools.pop(best)
+            selected_pairs.append(indices)
+            # 每行对应不同点时，随机前缀足以覆盖配额及所有可能的冲突。
+            size = min(len(indices), quota + len(seen)) if capacity == len(indices) else len(indices)
+            candidates = rng.sample(indices, size)
+            chosen = []
+            for index in candidates:
+                point = self.records[index].point_group
+                if point not in seen:
+                    chosen.append(index)
+                    seen.add(point)
+                    if len(chosen) == quota:
+                        break
+            if not chosen:
+                # 该图对的点都已用过。尽量把重叠点从有余量的图对挪过来，
+                # 保证每个选中的图对至少有一条记录。
+                donors = {
+                    self.records[i].point_group: (previous, i)
+                    for previous in selections if len(previous) > 1 for i in previous
+                }
+                for index in candidates:
+                    donor = donors.get(self.records[index].point_group)
+                    if donor is not None:
+                        previous, old_index = donor
+                        previous.remove(old_index)
+                        chosen.append(index)
+                        break
+                if not chosen:
+                    chosen.append(candidates[0])
+            selections.append(chosen)
+
+        selected = [i for chosen in selections for i in chosen]
+        # 先从已选图对补采其它物理点，确实不足才按缺口在原图对内重复。
+        if len(selected) < count:
+            shortfalls = [
+                indices for indices, chosen, quota in zip(selected_pairs, selections, quotas)
+                for _ in range(quota - len(chosen))
+            ]
+            remaining = [
+                i for indices in selected_pairs for i in indices
+                if self.records[i].point_group not in seen
+            ]
+            rng.shuffle(remaining)
+            for index in remaining:
+                point = self.records[index].point_group
+                if point not in seen:
+                    selected.append(index)
+                    seen.add(point)
+                    shortfalls.pop()
+                    if not shortfalls:
+                        break
+            selected.extend(rng.choice(indices) for indices in shortfalls)
+        return selected
+
     def __iter__(self) -> Iterator[list[int]]:
         """逐 batch 产生 dataset index 列表。"""
         # 同一个 sampler 会被 DataLoader 在每个 epoch 重新迭代。
@@ -577,24 +739,15 @@ class FingerImagePairBatchSampler(Sampler[list[int]]):
             )
             rng.shuffle(per_finger_counts)
             batch: list[int] = []
-            for finger_id, pair_count in zip(selected_fingers, per_finger_counts):
-                image_pair_id = rng.choice(list(self.groups[finger_id].keys()))
-                candidates = self.groups[finger_id][image_pair_id]
-                batch.extend(
-                    sample_unique_point_indices(
-                        self.records,
-                        candidates,
-                        pair_count,
-                        rng,
-                    )
-                )
+            for finger_id, finger_count in zip(selected_fingers, per_finger_counts):
+                if self.image_pairs_per_finger == 1:
+                    # 保持旧模式的随机调用顺序和稀疏图对补采样方式。
+                    image_pair_id = rng.choice(list(self.groups[finger_id]))
+                    candidates = self.groups[finger_id][image_pair_id]
+                    batch.extend(sample_unique_point_indices(self.records, candidates, finger_count, rng))
+                else:
+                    batch.extend(self._sample_multiple_pairs(finger_id, finger_count, rng))
 
-            # 默认 drop_incomplete=True。若某些图组可用点太少，会丢掉不完整 batch；
-            # smoke/调试场景也可以改成补采样。
-            if len(batch) < self.batch_size and not self.drop_incomplete:
-                batch.extend(rng.choices(batch, k=self.batch_size - len(batch)))
-            if len(batch) > self.batch_size:
-                batch = batch[: self.batch_size]
-            if len(batch) == self.batch_size or not self.drop_incomplete:
-                rng.shuffle(batch)
-                yield batch
+            # 两种模式均在指内补齐，不因稀疏图对缩短 epoch。
+            rng.shuffle(batch)
+            yield batch

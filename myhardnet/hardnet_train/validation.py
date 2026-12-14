@@ -10,15 +10,17 @@ from typing import Any, Iterator
 import torch
 from torch.utils.data import DataLoader, Sampler
 
-from hardnet_train.data import (
+from .data import (
     FingerprintPairDataset,
     PairRecord,
+    TargetCandidateCollator,
     allocate_finger_pair_counts,
     build_finger_image_pair_index,
     sample_unique_point_indices,
 )
-from hardnet_train.loss import HardNetLoss
-from hardnet_train.metrics import RunningMean, in_batch_descriptor_validation_metrics
+from .hadamard_loss import HammingRatioLoss
+from .loss import HardNetLoss
+from .metrics import RunningMean, in_batch_descriptor_validation_metrics
 
 
 AUTO_VALIDATION_FINGER_COUNT = "auto"
@@ -110,6 +112,48 @@ def _build_repeating_shuffle_schedule(
     return tuple(scheduled[: int(count)])
 
 
+def _unique_validation_plan(
+    groups: dict[str, dict[str, list[int]]],
+    fingers: tuple[str, ...],
+    batch_count: int,
+    batch_size: int,
+    seed: int,
+    rng: random.Random,
+) -> FixedValidationBatchPlan:
+    """按指轮转，图对内连续取样。所有入选手指的记录用尽后才开始下一轮。"""
+    schedules = {finger: [] for finger in fingers}
+    pools: dict[str, list[tuple[str, int]]] = {}
+    batches = []
+    for _ in range(batch_count):
+        batch = []
+        while len(batch) < batch_size:
+            if not pools:
+                for finger in fingers:
+                    pairs = list(groups[finger].items())
+                    rng.shuffle(pairs)
+                    pools[finger] = [
+                        (pair, index) for pair, indices in pairs
+                        for index in rng.sample(indices, len(indices))
+                    ]
+            order = list(pools)
+            rng.shuffle(order)
+            for finger in order:
+                pair, index = pools[finger].pop()
+                schedules[finger].append(pair)
+                batch.append(index)
+                if not pools[finger]:
+                    del pools[finger]
+                if len(batch) == batch_size:
+                    break
+        rng.shuffle(batch)
+        batches.append(tuple(batch))
+    return FixedValidationBatchPlan(
+        batches=tuple(batches), selected_finger_ids=fingers,
+        scheduled_image_pair_ids=tuple(tuple(schedules[finger]) for finger in fingers),
+        batch_size=batch_size, seed=seed,
+    )
+
+
 def build_fixed_validation_batch_plan(
     records: list[PairRecord],
     *,
@@ -117,6 +161,7 @@ def build_fixed_validation_batch_plan(
     batch_count: int,
     batch_size: int,
     seed: int,
+    unique_records: bool = False,
 ) -> FixedValidationBatchPlan:
     """按训练 sampler 的结构构造确定性验证 batch，不预分配负样本。"""
 
@@ -197,6 +242,8 @@ def build_fixed_validation_batch_plan(
 
     rng = random.Random(seed)
     selected_fingers = tuple(rng.sample(available_fingers, finger_count))
+    if unique_records:
+        return _unique_validation_plan(groups, selected_fingers, batch_count, batch_size, seed, rng)
     scheduled_image_pairs = tuple(
         _build_repeating_shuffle_schedule(
             sorted(groups[finger_id]),
@@ -251,6 +298,7 @@ def make_fixed_validation_loader(
     pin_memory: bool,
     persistent_workers: bool,
     prefetch_factor: int,
+    extra_candidates_per_image: int = 0,
 ) -> DataLoader:
     """构造按固定 batch plan 读取正样本对及训练元数据的 DataLoader。"""
 
@@ -261,6 +309,8 @@ def make_fixed_validation_loader(
         "num_workers": worker_count,
         "pin_memory": bool(pin_memory) and torch.cuda.is_available(),
     }
+    if extra_candidates_per_image:
+        options["collate_fn"] = TargetCandidateCollator(dataset, extra_candidates_per_image, plan.seed)
     if worker_count > 0:
         options["persistent_workers"] = bool(persistent_workers)
         options["prefetch_factor"] = max(1, int(prefetch_factor))
@@ -404,12 +454,45 @@ def _metadata_to_device(
     }
 
 
+def descriptor_batch_loss(
+    model: torch.nn.Module,
+    criterion: HardNetLoss | HammingRatioLoss,
+    batch: dict[str, Any],
+    device: torch.device,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype | None,
+    channels_last: bool,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """训练和验证共用前向。额外候选与 positive 共享一次前向，不占正样本槽位。"""
+    metadata = _metadata_to_device(batch, device)
+    anchor = batch["anchor"].to(device, non_blocking=True)
+    target = batch["positive"].to(device, non_blocking=True)
+    count = target.size(0)
+    if "extra_patches" in batch and batch["extra_patches"].size(0):
+        target = torch.cat((target, batch["extra_patches"].to(device, non_blocking=True)))
+        for key in ("extra_xy", "extra_point_group", "extra_frame_group"):
+            metadata[key] = batch[key].to(device, non_blocking=True)
+    if channels_last:
+        anchor = anchor.contiguous(memory_format=torch.channels_last)
+        target = target.contiguous(memory_format=torch.channels_last)
+    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+        if isinstance(criterion, HammingRatioLoss):
+            anchor_desc = criterion.encode(model, anchor)
+            target_desc = criterion.encode(model, target)
+        else:
+            anchor_desc = model(anchor)
+            target_desc = model(target)
+    if target_desc.size(0) > count:
+        metadata["extra_desc"] = target_desc[count:].float()
+    return criterion(anchor_desc.float(), target_desc[:count].float(), **metadata)
+
+
 @torch.inference_mode()
 def evaluate_fixed_validation_batches(
     model: torch.nn.Module,
     loader: DataLoader,
     plan: FixedValidationBatchPlan,
-    criterion: HardNetLoss,
+    criterion: HardNetLoss | HammingRatioLoss,
     device: torch.device,
     amp_enabled: bool,
     amp_dtype: torch.dtype | None,
@@ -420,25 +503,17 @@ def evaluate_fixed_validation_batches(
     model.eval()
     loss_meter = RunningMean()
     distance_batches: list[InBatchValidationDistances] = []
+    binary = isinstance(criterion, HammingRatioLoss)
+    ratio_correct = ratio_valid = 0
     for batch in loader:
-        anchor = batch["anchor"].to(device, non_blocking=True)
-        positive = batch["positive"].to(device, non_blocking=True)
-        if channels_last:
-            anchor = anchor.contiguous(memory_format=torch.channels_last)
-            positive = positive.contiguous(memory_format=torch.channels_last)
-        with torch.autocast(
-            device_type=device.type,
-            dtype=amp_dtype,
-            enabled=amp_enabled,
-        ):
-            anchor_desc = model(anchor)
-            positive_desc = model(positive)
-        loss, stats = criterion(
-            anchor_desc.float(),
-            positive_desc.float(),
-            **_metadata_to_device(batch, device),
+        # 部署基线为 FP32，避免验证时 AMP 舍入改变接近零的 bit。
+        loss, stats = descriptor_batch_loss(
+            model, criterion, batch, device, amp_enabled and not binary, amp_dtype, channels_last
         )
-        loss_meter.update(loss.item(), anchor.size(0))
+        loss_meter.update(loss.item(), batch["anchor"].size(0))
+        if binary:
+            ratio_correct += int(stats["ratio_correct_count"].item())
+            ratio_valid += int(stats["ratio_valid_count"].item())
         distance_batches.append(
             detach_validation_distances_to_cpu(
                 InBatchValidationDistances(
@@ -457,5 +532,13 @@ def evaluate_fixed_validation_batches(
         margin=criterion.margin,
         plan=plan,
     )
+    if binary:
+        if not ratio_valid:
+            raise RuntimeError(
+                "No valid same-image negatives for Ratio Recall. Check target candidate "
+                "coverage, validation data and spatial separation."
+            )
+        metrics["ratio_valid_count"] = float(ratio_valid)
+        metrics["ratio_recall"] = ratio_correct / ratio_valid
     metrics["loss"] = loss_meter.value
     return metrics

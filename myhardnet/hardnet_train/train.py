@@ -48,6 +48,7 @@ import yaml
 from torch.utils.data import DataLoader
 
 from hardnet_train.checkpoint_selection import (
+    BINARY_RATIO,
     MATCHING_V2,
     checkpoint_selection_metrics,
     checkpoint_selection_state_from_metrics,
@@ -58,7 +59,9 @@ from hardnet_train.data import (
     FingerImagePairBatchSampler,
     FingerprintPairDataset,
     PatchAugmentationConfig,
+    TargetCandidateCollator,
 )
+from hardnet_train.hadamard_loss import HadamardRatioLoss
 from hardnet_train.loss import HardNetLoss, normalize_hard_negative_strategy
 from hardnet_train.metrics import RunningMean
 from hardnet_train.negative_sampling import (
@@ -80,6 +83,7 @@ from hardnet_train.model_report import write_model_structure_report
 from hardnet_train.optim import build_optimizer, normalize_optimizer_name, optimizer_name
 from hardnet_train.validation import (
     build_fixed_validation_batch_plan,
+    descriptor_batch_loss,
     evaluate_fixed_validation_batches,
     make_fixed_validation_loader,
     normalize_validation_finger_count,
@@ -87,6 +91,18 @@ from hardnet_train.validation import (
 
 
 FLOAT_VALIDATION_LOSS_KIND = "hardnet_loss_v1"
+HADAMARD_LOSS_KIND = "hadamard_ratio_v1"
+NATIVE_LOSS_KIND = "native_ratio_v1"
+RATIO_DEFAULTS = {
+    "margin": 0.08,
+    "hard_negative_top_k": 3,
+    "hard_negative_top1_weight": 0.6,
+    "ratio_threshold": 0.90,
+    "ratio_loss_weight": 0.5,
+    "positive_tail_loss_weight": 0.0,
+    "positive_tail_fraction": 0.10,
+    "positive_tail_target": 0.30,
+}
 INFERENCE_UNUSED_CHECKPOINT_FIELDS = frozenset({
     "epoch",
     "global_step",
@@ -171,6 +187,39 @@ def resolve_resume_checkpoint(
     raise FileNotFoundError(f"resume checkpoint not found: {checkpoint_path}")
 
 
+def loss_kind(config: Mapping[str, Any]) -> str:
+    kind = config.get("training", {}).get("loss", FLOAT_VALIDATION_LOSS_KIND)
+    if kind not in (FLOAT_VALIDATION_LOSS_KIND, HADAMARD_LOSS_KIND, NATIVE_LOSS_KIND):
+        raise ValueError(f"Unsupported training.loss: {kind!r}.")
+    return kind
+
+
+def configure_ratio_training(config: dict[str, Any], *, native: bool = False) -> None:
+    """检查训练损失与验证指标是否匹配，并将实际默认值写入配置快照。"""
+    kind = loss_kind(config)
+    expected = NATIVE_LOSS_KIND if native else HADAMARD_LOSS_KIND
+    if kind not in (FLOAT_VALIDATION_LOSS_KIND, expected):
+        raise ValueError(f"This training entry point requires {expected} for Ratio training.")
+    if (kind == expected) != (config["checkpoint_selection"]["strategy"] == BINARY_RATIO):
+        raise ValueError(f"{expected} and binary_ratio_v1 must be enabled together.")
+    if kind != expected:
+        return
+    if not native:
+        dim = config["model"]["descriptor_dim"]
+        if dim < 2 or dim & (dim - 1):
+            raise ValueError("Hadamard descriptor_dim must be a power of two >= 2.")
+    training = config["training"]
+    obsolete = [key for key in training if key.startswith(("positive_tail_p95", "positive_tail_p99"))]
+    if obsolete:
+        raise ValueError(f"Remove legacy percentile settings for CVaR: {obsolete}.")
+    for name, default in RATIO_DEFAULTS.items():
+        training[name] = type(default)(training.get(name, default))
+    training["image_pairs_per_finger"] = int(training.get("image_pairs_per_finger", 4))
+    training["extra_candidates_per_image"] = int(training.get("extra_candidates_per_image", 32))
+    if training["image_pairs_per_finger"] < 1 or training["extra_candidates_per_image"] < 0:
+        raise ValueError("Require image_pairs_per_finger >= 1 and extra_candidates_per_image >= 0.")
+
+
 def negative_sampling_contract(config: Mapping[str, Any]) -> dict[str, Any]:
     """提取会改变训练标签、验证配对与 checkpoint 选模的协议。"""
 
@@ -222,6 +271,18 @@ def descriptor_loss_contract(config: Mapping[str, Any]) -> dict[str, Any]:
     training = config.get("training", {})
     if not isinstance(training, Mapping):
         raise ValueError("training config section must be a mapping.")
+    kind = loss_kind(config)
+    if kind in (HADAMARD_LOSS_KIND, NATIVE_LOSS_KIND):
+        return {
+            "contract_version": 2,
+            "loss": kind,
+            "transform": "hadamard_fwht_v2" if kind == HADAMARD_LOSS_KIND else "native_sign",
+            "zero_is_one": True,
+            **{key: training.get(key, default) for key, default in RATIO_DEFAULTS.items()},
+            **{key: training[key] for key in (
+                "batch_size", "fingers_per_batch", "image_pairs_per_finger", "extra_candidates_per_image"
+            )},
+        }
     return {
         "contract_version": 1,
         "margin": float(training.get("margin", 1.0)),
@@ -461,6 +522,7 @@ def make_loader(config: dict[str, Any], split: str, batch_size: int, steps: int,
             "hard_negative_strategy='different_finger' requires at least 2 fingers per batch "
             f"for split={split}. Got fingers_per_batch={fingers_per_batch}, available_fingers={available_fingers}."
         )
+    binary = loss_kind(config) in (HADAMARD_LOSS_KIND, NATIVE_LOSS_KIND)
     sampler = FingerImagePairBatchSampler(
         records=dataset.records,
         batch_size=batch_size,
@@ -468,6 +530,7 @@ def make_loader(config: dict[str, Any], split: str, batch_size: int, steps: int,
         batches_per_epoch=steps,
         seed=seed,
         drop_incomplete=True,
+        image_pairs_per_finger=int(train_cfg["image_pairs_per_finger"]) if binary else 1,
     )
     num_workers = max(0, int(data_cfg.get("num_workers", 0)))
     loader_options: dict[str, Any] = {
@@ -476,6 +539,10 @@ def make_loader(config: dict[str, Any], split: str, batch_size: int, steps: int,
         "num_workers": num_workers,
         "pin_memory": bool(data_cfg.get("pin_memory", False)) and torch.cuda.is_available(),
     }
+    if binary and train_cfg["extra_candidates_per_image"]:
+        loader_options["collate_fn"] = TargetCandidateCollator(
+            dataset, train_cfg["extra_candidates_per_image"], seed=None
+        )
     # 只有多进程 DataLoader 支持持续 worker 和预取参数。持续 worker 可以避免
     # Windows 在每个 epoch 都重新创建进程，预取则让 CPU 读图与 GPU 计算重叠。
     if num_workers > 0:
@@ -581,7 +648,7 @@ def set_optimizer_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
 
 def train_one_epoch(
     model: torch.nn.Module,
-    criterion: HardNetLoss,
+    criterion: HardNetLoss | HadamardRatioLoss,
     loader: DataLoader,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
@@ -611,6 +678,8 @@ def train_one_epoch(
     pos_meter = RunningMean()
     neg_meter = RunningMean()
     tail_meter = RunningMean()
+    binary_meter = RunningMean()
+    ratio_meter = RunningMean()
     pos_p95_meter = RunningMean()
     pos_p99_meter = RunningMean()
     start = time.time()
@@ -621,51 +690,19 @@ def train_one_epoch(
         lr = scheduled_lr(base_lr, global_step, total_steps, scheduler, warmup_steps, eta_min)
         set_optimizer_lr(optimizer, lr)
 
-        # DataLoader 返回 CPU tensor；non_blocking=True 在 pin_memory + CUDA 时可加速拷贝。
-        anchor = batch["anchor"].to(device, non_blocking=True)
-        positive = batch["positive"].to(device, non_blocking=True)
-        point_group = batch["point_group"].to(device, non_blocking=True)
-        finger_group = batch["finger_group"].to(device, non_blocking=True)
-        anchor_xy = batch["anchor_xy"].to(device, non_blocking=True)
-        positive_xy = batch["positive_xy"].to(device, non_blocking=True)
-        anchor_coordinate_frame_group = batch[
-            "anchor_coordinate_frame_group"
-        ].to(device, non_blocking=True)
-        positive_coordinate_frame_group = batch[
-            "positive_coordinate_frame_group"
-        ].to(device, non_blocking=True)
-        if channels_last:
-            anchor = anchor.contiguous(memory_format=torch.channels_last)
-            positive = positive.contiguous(memory_format=torch.channels_last)
-
-        # 两个分支共享同一个 HardNet 权重，等价于 siamese/two-stream CNN。
         optimizer.zero_grad(set_to_none=True)
-        with torch.autocast(
-            device_type=device.type,
-            dtype=amp_dtype,
-            enabled=amp_enabled,
-        ):
-            anchor_desc = model(anchor)
-            positive_desc = model(positive)
-        # point_group 会屏蔽同一物理点，避免伪负样本参与 hardest negative。
-        # 描述子网络使用 AMP，距离矩阵和 hardest-negative loss 保持 FP32，
-        # 避免极接近样本在半精度下出现排序抖动。
-        loss, stats = criterion(
-            anchor_desc.float(),
-            positive_desc.float(),
-            point_group=point_group,
-            finger_group=finger_group,
-            anchor_xy=anchor_xy,
-            positive_xy=positive_xy,
-            anchor_coordinate_frame_group=anchor_coordinate_frame_group,
-            positive_coordinate_frame_group=positive_coordinate_frame_group,
+        loss, stats = descriptor_batch_loss(
+            model, criterion, batch, device, amp_enabled, amp_dtype, channels_last
         )
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
 
         # 日志中的 pos/neg 是 batch 内平均距离，用于观察正负分布是否逐渐拉开。
-        batch_size = anchor.size(0)
+        batch_size = batch["anchor"].size(0)
+        if isinstance(criterion, HadamardRatioLoss):
+            binary_meter.update(stats["binary_loss"].item(), batch_size)
+            ratio_meter.update(stats["ratio_loss"].item(), batch_size)
         valid = stats["valid_triplets"]
         loss_meter.update(float(loss.item()), batch_size)
         pos_meter.update(float(stats["pos_dist"].mean().item()), batch_size)
@@ -693,6 +730,8 @@ def train_one_epoch(
 
     return {
         "loss": loss_meter.value,
+        "binary_loss": binary_meter.value,
+        "ratio_loss": ratio_meter.value,
         "pos_dist": pos_meter.value,
         "neg_dist": neg_meter.value,
         "positive_tail_loss": tail_meter.value,
@@ -724,7 +763,7 @@ def save_checkpoint(
         "global_step": global_step,
         "checkpoint_format_version": 2,
         "training_task": "float_descriptor",
-        "validation_loss_kind": FLOAT_VALIDATION_LOSS_KIND,
+        "validation_loss_kind": loss_kind(resolved_config),
         "descriptor_kind": "float",
         "descriptor_metric": "l2",
         "negative_sampling_contract": negative_sampling_contract(resolved_config),
@@ -828,7 +867,7 @@ def load_checkpoint(
     if not isinstance(checkpoint, Mapping):
         raise ValueError(f"Unsupported checkpoint format: {checkpoint_path}")
     validate_resume_checkpoint_state(checkpoint, checkpoint_path)
-    if checkpoint.get("validation_loss_kind") != FLOAT_VALIDATION_LOSS_KIND:
+    if checkpoint.get("validation_loss_kind") != loss_kind(config):
         raise ValueError(
             "Checkpoint uses a different validation loss and best-score history. "
             "Start a new experiment in a new output directory."
@@ -898,6 +937,7 @@ def append_metrics(path: Path, row: dict[str, Any]) -> None:
         if write_header:
             writer.writeheader()
         writer.writerow(
+            row if "val_ratio_recall" in row else
             {name: _format_metric_value(value) for name, value in row.items()}
         )
 
@@ -1182,6 +1222,8 @@ def main() -> None:
     )
     train_cfg["hard_negative_strategy"] = normalize_hard_negative_strategy(train_cfg.get("hard_negative_strategy", "same_finger_allowed"))
     train_cfg["hard_negative_top_k"] = int(train_cfg.get("hard_negative_top_k", 3))
+    configure_ratio_training(config)
+    binary = loss_kind(config) == HADAMARD_LOSS_KIND
     configured_validation_fingers = validation_cfg["finger_count"]
     if (
         train_cfg["hard_negative_strategy"] == "different_finger"
@@ -1231,13 +1273,13 @@ def main() -> None:
         )
         if (
             not isinstance(previous_config, Mapping)
-            or previous_config.get("validation_loss_kind") != FLOAT_VALIDATION_LOSS_KIND
+            or previous_config.get("validation_loss_kind") != loss_kind(config)
         ):
             raise ValueError(
                 f"Existing metrics use a different or unknown validation loss: {metrics_path}. "
                 "Use a new output directory."
             )
-    config["validation_loss_kind"] = FLOAT_VALIDATION_LOSS_KIND
+    config["validation_loss_kind"] = loss_kind(config)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # 训练 batch 随 epoch 改变；验证 batch 在启动时按固定 seed 构建一次并复用。
@@ -1261,6 +1303,7 @@ def main() -> None:
         batch_count=int(validation_cfg["batch_count"]),
         batch_size=int(validation_cfg["batch_size"]),
         seed=int(validation_cfg["seed"]),
+        unique_records=binary,
     )
     validation_cfg["finger_count"] = validation_plan.finger_count
     if (
@@ -1278,36 +1321,44 @@ def main() -> None:
         pin_memory=bool(data_cfg.get("pin_memory", False)),
         persistent_workers=bool(data_cfg.get("persistent_workers", True)),
         prefetch_factor=int(data_cfg.get("prefetch_factor", 2)),
+        extra_candidates_per_image=train_cfg["extra_candidates_per_image"] if binary else 0,
     )
     model = build_descriptor_model(model_cfg).to(device)
     if channels_last:
         model = model.to(memory_format=torch.channels_last)
-    criterion = HardNetLoss(
-        margin=float(train_cfg.get("margin", 1.0)),
-        hard_negative_strategy=str(train_cfg.get("hard_negative_strategy", "same_finger_allowed")),
-        hard_negative_top_k=int(train_cfg.get("hard_negative_top_k", 3)),
-        hard_negative_top1_weight=float(
-            train_cfg.get("hard_negative_top1_weight", 0.6)
-        ),
-        positive_tail_loss_weight=float(
-            train_cfg.get("positive_tail_loss_weight", 0.10)
-        ),
-        positive_tail_p95_weight=float(
-            train_cfg.get("positive_tail_p95_weight", 0.7)
-        ),
-        positive_tail_p99_weight=float(
-            train_cfg.get("positive_tail_p99_weight", 0.3)
-        ),
-        positive_tail_p95_target=float(
-            train_cfg.get("positive_tail_p95_target", 0.75)
-        ),
-        positive_tail_p99_target=float(
-            train_cfg.get("positive_tail_p99_target", 0.90)
-        ),
-        same_finger_min_coordinate_separation_px=float(
-            train_cfg["same_finger_min_coordinate_separation_px"]
-        ),
-    )
+    if binary:
+        criterion = HadamardRatioLoss(
+            **{key: train_cfg[key] for key in RATIO_DEFAULTS},
+            hard_negative_strategy=train_cfg["hard_negative_strategy"],
+            same_finger_min_coordinate_separation_px=train_cfg["same_finger_min_coordinate_separation_px"],
+        )
+    else:
+        criterion = HardNetLoss(
+            margin=float(train_cfg.get("margin", 1.0)),
+            hard_negative_strategy=str(train_cfg.get("hard_negative_strategy", "same_finger_allowed")),
+            hard_negative_top_k=int(train_cfg.get("hard_negative_top_k", 3)),
+            hard_negative_top1_weight=float(
+                train_cfg.get("hard_negative_top1_weight", 0.6)
+            ),
+            positive_tail_loss_weight=float(
+                train_cfg.get("positive_tail_loss_weight", 0.10)
+            ),
+            positive_tail_p95_weight=float(
+                train_cfg.get("positive_tail_p95_weight", 0.7)
+            ),
+            positive_tail_p99_weight=float(
+                train_cfg.get("positive_tail_p99_weight", 0.3)
+            ),
+            positive_tail_p95_target=float(
+                train_cfg.get("positive_tail_p95_target", 0.75)
+            ),
+            positive_tail_p99_target=float(
+                train_cfg.get("positive_tail_p99_target", 0.90)
+            ),
+            same_finger_min_coordinate_separation_px=float(
+                train_cfg["same_finger_min_coordinate_separation_px"]
+            ),
+        )
     optimizer = build_optimizer(model, optim_cfg)
 
     scheduler = str(train_cfg.get("scheduler", "warmup_cosine"))
@@ -1359,9 +1410,9 @@ def main() -> None:
         f"hard_negative_top_k={train_cfg.get('hard_negative_top_k', 3)} "
         f"hard_negative_top1_weight={train_cfg.get('hard_negative_top1_weight', 0.6)} "
         f"positive_tail_loss_weight={train_cfg.get('positive_tail_loss_weight', 0.10)} "
-        f"positive_tail_targets="
-        f"{train_cfg.get('positive_tail_p95_target', 0.75)}/"
-        f"{train_cfg.get('positive_tail_p99_target', 0.90)} "
+        f"loss={loss_kind(config)} "
+        f"image_pairs_per_finger={train_cfg.get('image_pairs_per_finger', 1)} "
+        f"extra_candidates_per_image={train_cfg.get('extra_candidates_per_image', 0)} "
         f"same_finger_min_coordinate_separation_px="
         f"{train_cfg['same_finger_min_coordinate_separation_px']} "
         f"scheduler={scheduler} warmup_epochs={warmup_epochs} eta_min={eta_min} "
@@ -1410,7 +1461,7 @@ def main() -> None:
         and metrics_path.is_file()
     )
     for epoch in range(start_epoch, epochs + 1):
-        if model_architecture(model) == "plain_spatial_l":
+        if binary or model_architecture(model) == "plain_spatial_l":
             # 新方案续训按绝对epoch恢复采样计划，避免重新播放第一轮的batch。
             train_loader.batch_sampler.set_epoch(epoch - 1)
         train_metrics, global_step = train_one_epoch(
@@ -1447,7 +1498,9 @@ def main() -> None:
         current_selection_score = val_metrics["checkpoint_selection_score"]
         current_fpr_at_tpr95 = val_metrics["fpr_at_tpr95"]
         current_tpr_at_low_fpr = val_metrics["tpr_at_fpr_1e_4"]
-        is_best = current_selection_score >= best_selection_score
+        is_best = current_selection_score > best_selection_score or (
+            not binary and current_selection_score == best_selection_score
+        )
         is_best_fpr = use_matching_v2 and current_fpr_at_tpr95 <= best_fpr
         is_best_tpr = use_matching_v2 and current_tpr_at_low_fpr >= best_tpr_at_low_fpr
         if is_best:
@@ -1548,11 +1601,24 @@ def main() -> None:
             "early_stop_best_selection_score": early_best_selection_score,
             "no_improve_epochs": no_improve_epochs,
         }
+        if binary:
+            metric_row.update(
+                train_binary_loss=train_metrics["binary_loss"],
+                train_ratio_loss=train_metrics["ratio_loss"],
+                val_ratio_recall=val_metrics["ratio_recall"],
+                val_ratio_valid_count=int(val_metrics["ratio_valid_count"]),
+            )
         append_metrics(output_dir / "metrics.csv", metric_row)
         completed_epoch = True
 
+        binary_summary = (
+            f"ratio_recall={val_metrics['ratio_recall']:.4g} "
+            f"ratio_valid={int(val_metrics['ratio_valid_count'])} "
+            f"tpr@1e-4={current_tpr_at_low_fpr:.4g} score={current_selection_score:.6g} "
+            if binary else ""
+        )
         print(
-            f"epoch={epoch} done "
+            f"epoch={epoch} done {binary_summary}"
             f"train_loss={train_metrics['loss']:.4g} "
             f"train_pos_tail={train_metrics['positive_tail_loss']:.4g} "
             f"train_pos_p95={train_metrics['positive_p95']:.4g} "

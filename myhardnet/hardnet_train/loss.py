@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from hardnet_train.negative_sampling import (
+from .negative_sampling import (
     DEFAULT_SAME_FINGER_MIN_COORDINATE_SEPARATION_PX,
     normalize_min_coordinate_separation,
     same_finger_nearby_mask,
@@ -75,6 +75,27 @@ class HardNegativeSelection:
     mean_negative_dist: torch.Tensor
     topk_candidate_index: torch.Tensor
 
+    def stats(
+        self,
+        positive_p95: torch.Tensor,
+        positive_p99: torch.Tensor,
+        positive_tail_loss: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        return {
+            "pos_dist": self.positive_dist.detach(),
+            "neg_dist": self.mean_negative_dist.detach(),
+            "valid_triplets": self.valid_anchor.detach(),
+            "hard_negative_count": self.negative_count.detach(),
+            "selected_negative_dist": self.topk_negative_dist.detach(),
+            "selected_negative_mask": self.valid_topk.detach(),
+            "candidate_dist": self.candidate_dist.detach(),
+            "candidate_mask": self.valid_candidate.detach(),
+            "selected_negative_candidate_index": self.topk_candidate_index.detach(),
+            "positive_p95": positive_p95.detach(),
+            "positive_p99": positive_p99.detach(),
+            "positive_tail_loss": positive_tail_loss.detach(),
+        }
+
 
 def select_hard_negatives(
     anchor: torch.Tensor,
@@ -89,8 +110,10 @@ def select_hard_negatives(
     positive_xy: torch.Tensor | None = None,
     anchor_coordinate_frame_group: torch.Tensor | None = None,
     positive_coordinate_frame_group: torch.Tensor | None = None,
+    distances: torch.Tensor | None = None,
+    mask_target_neighbors: bool = False,
 ) -> HardNegativeSelection:
-    """按训练契约构建合法候选掩码并选择双向 top-k 难负样本。"""
+    """选择双向 top-k 难负样本。可传入预计算的 [B, B] 距离，默认使用 L2。"""
 
     if anchor.shape != positive.shape:
         raise ValueError(
@@ -111,7 +134,10 @@ def select_hard_negatives(
     )
 
     batch_size = int(anchor.size(0))
-    distances = pairwise_l2_for_unit_vectors(anchor, positive)
+    if distances is None:
+        distances = pairwise_l2_for_unit_vectors(anchor, positive)
+    elif distances.shape != (batch_size, batch_size):
+        raise ValueError("distances must have shape [batch, batch].")
     positive_dist = distances.diag()
     invalid = torch.eye(
         batch_size,
@@ -173,6 +199,10 @@ def select_hard_negatives(
             coordinate_frame_group=positive_coordinate_frame_group,
             min_coordinate_separation_px=min_separation,
         )
+        if mask_target_neighbors:
+            # 多图采样时，即使源图不同，目标图中正确匹配点的近邻也应屏蔽。
+            anchor_invalid = anchor_invalid | positive_invalid.t()
+            positive_invalid = anchor_invalid.t()
 
     large_value = torch.finfo(distances.dtype).max / 16.0
     negative_candidates = torch.cat(
@@ -216,6 +246,54 @@ def select_hard_negatives(
         mean_negative_dist=mean_negative_dist,
         topk_candidate_index=topk_indices,
     )
+
+
+def weighted_topk_hinge(
+    selection: HardNegativeSelection, margin: float, hard_negative_top1_weight: float
+) -> torch.Tensor:
+    """对有合法负样本的行计算加权 hinge 均值。"""
+
+    # top-k 候选已经按距离从近到远排序。top-1 使用更高权重，剩余权重
+    # 在其他有效候选之间均分；有效候选不足 k 个时重新归一化，避免样本
+    # 因为合法候选数量不同而改变整体 loss 权重。
+    selected_k = int(selection.topk_negative_dist.shape[1])
+    valid_topk = selection.valid_topk.to(
+        dtype=selection.topk_negative_dist.dtype,
+    )
+    valid_count = selection.negative_count.to(
+        dtype=selection.topk_negative_dist.dtype,
+    )
+    negative_weights = torch.zeros_like(selection.topk_negative_dist)
+    if selected_k == 1:
+        negative_weights[:, 0] = valid_topk[:, 0]
+    else:
+        has_multiple = valid_count > 1.0
+        top1_weight = torch.where(
+            has_multiple,
+            valid_count.new_full(valid_count.shape, hard_negative_top1_weight),
+            valid_count.new_ones(valid_count.shape),
+        )
+        negative_weights[:, 0] = valid_topk[:, 0] * top1_weight
+        remaining_weight = torch.where(
+            has_multiple,
+            1.0 - top1_weight,
+            torch.zeros_like(top1_weight),
+        )
+        remaining_count = (valid_count - 1.0).clamp_min(1.0)
+        negative_weights[:, 1:] = (
+            valid_topk[:, 1:]
+            * remaining_weight[:, None]
+            / remaining_count[:, None]
+        )
+    per_negative = torch.clamp(
+        margin
+        + selection.positive_dist[:, None]
+        - selection.topk_negative_dist,
+        min=0.0,
+    )
+    per_sample = (negative_weights * per_negative).sum(dim=1)
+    per_sample = per_sample / negative_weights.sum(dim=1).clamp_min(1e-8)
+    return per_sample[selection.valid_anchor].mean()
 
 
 class HardNetLoss(nn.Module):
@@ -324,23 +402,8 @@ class HardNetLoss(nn.Module):
 
         if not torch.any(selection.valid_anchor):
             zero = selection.positive_dist.sum() * 0.0
-            stats = {
-                "pos_dist": selection.positive_dist.detach(),
-                "neg_dist": selection.mean_negative_dist.detach(),
-                "valid_triplets": selection.valid_anchor.detach(),
-                "hard_negative_count": selection.negative_count.detach(),
-                "selected_negative_dist": selection.topk_negative_dist.detach(),
-                "selected_negative_mask": selection.valid_topk.detach(),
-                "candidate_dist": selection.candidate_dist.detach(),
-                "candidate_mask": selection.valid_candidate.detach(),
-                "selected_negative_candidate_index": (
-                    selection.topk_candidate_index.detach()
-                ),
-                "positive_p95": selection.positive_dist.new_tensor(float("nan")),
-                "positive_p99": selection.positive_dist.new_tensor(float("nan")),
-                "positive_tail_loss": zero.detach(),
-            }
-            return zero, stats
+            nan = selection.positive_dist.new_tensor(float("nan"))
+            return zero, selection.stats(nan, nan, zero)
 
         valid_positive_dist = selection.positive_dist[selection.valid_anchor]
         positive_p95 = torch.quantile(valid_positive_dist, 0.95)
@@ -365,62 +428,8 @@ class HardNetLoss(nn.Module):
             / percentile_weight_sum
         )
 
-        # top-k 候选已经按距离从近到远排序。top-1 使用更高权重，剩余权重
-        # 在其他有效候选之间均分；有效候选不足 k 个时重新归一化，避免样本
-        # 因为合法候选数量不同而改变整体 loss 权重。
-        selected_k = int(selection.topk_negative_dist.shape[1])
-        valid_topk = selection.valid_topk.to(
-            dtype=selection.topk_negative_dist.dtype,
+        ranking_loss = weighted_topk_hinge(
+            selection, self.margin, self.hard_negative_top1_weight
         )
-        valid_count = selection.negative_count.to(
-            dtype=selection.topk_negative_dist.dtype,
-        )
-        negative_weights = torch.zeros_like(selection.topk_negative_dist)
-        if selected_k == 1:
-            negative_weights[:, 0] = valid_topk[:, 0]
-        else:
-            has_multiple = valid_count > 1.0
-            top1_weight = torch.where(
-                has_multiple,
-                valid_count.new_full(valid_count.shape, self.hard_negative_top1_weight),
-                valid_count.new_ones(valid_count.shape),
-            )
-            negative_weights[:, 0] = valid_topk[:, 0] * top1_weight
-            remaining_weight = torch.where(
-                has_multiple,
-                1.0 - top1_weight,
-                torch.zeros_like(top1_weight),
-            )
-            remaining_count = (valid_count - 1.0).clamp_min(1.0)
-            negative_weights[:, 1:] = (
-                valid_topk[:, 1:]
-                * remaining_weight[:, None]
-                / remaining_count[:, None]
-            )
-        per_negative = torch.clamp(
-            self.margin
-            + selection.positive_dist[:, None]
-            - selection.topk_negative_dist,
-            min=0.0,
-        )
-        per_sample = (negative_weights * per_negative).sum(dim=1)
-        per_sample = per_sample / negative_weights.sum(dim=1).clamp_min(1e-8)
-        ranking_loss = per_sample[selection.valid_anchor].mean()
         loss = ranking_loss + positive_tail_loss
-        stats = {
-            "pos_dist": selection.positive_dist.detach(),
-            "neg_dist": selection.mean_negative_dist.detach(),
-            "valid_triplets": selection.valid_anchor.detach(),
-            "hard_negative_count": selection.negative_count.detach(),
-            "selected_negative_dist": selection.topk_negative_dist.detach(),
-            "selected_negative_mask": selection.valid_topk.detach(),
-            "candidate_dist": selection.candidate_dist.detach(),
-            "candidate_mask": selection.valid_candidate.detach(),
-            "selected_negative_candidate_index": (
-                selection.topk_candidate_index.detach()
-            ),
-            "positive_p95": positive_p95.detach(),
-            "positive_p99": positive_p99.detach(),
-            "positive_tail_loss": positive_tail_loss.detach(),
-        }
-        return loss, stats
+        return loss, selection.stats(positive_p95, positive_p99, positive_tail_loss)

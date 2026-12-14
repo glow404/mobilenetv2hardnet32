@@ -36,6 +36,7 @@ from hardnet_train.checkpoint_selection import (
     normalize_checkpoint_selection_config,
 )
 from hardnet_train.data import FingerprintPairDataset
+from hardnet_train.hadamard_loss import HammingRatioLoss
 from hardnet_train.loss import normalize_hard_negative_strategy
 from hardnet_train.metrics import RunningMean
 from hardnet_train.negative_sampling import (
@@ -57,7 +58,11 @@ from hardnet_train.optim import (
     optimizer_name,
 )
 from hardnet_train.train import (
+    NATIVE_LOSS_KIND,
+    RATIO_DEFAULTS,
     append_metrics,
+    configure_ratio_training,
+    loss_kind,
     configure_cuda,
     descriptor_loss_contract,
     finalize_checkpoints,
@@ -79,6 +84,8 @@ from hardnet_train.train import (
 )
 from hardnet_train.validation import (
     build_fixed_validation_batch_plan,
+    descriptor_batch_loss,
+    evaluate_fixed_validation_batches,
     make_fixed_validation_loader,
     normalize_validation_finger_count,
 )
@@ -109,7 +116,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--resume", default=None)
     parser.add_argument("--resume-auto", action="store_true")
-    parser.add_argument("--smoke-test", action="store_true", help="Direct models: 3 epochs x 2 steps on a small data subset; not an accuracy experiment.")
+    parser.add_argument("--smoke-test", action="store_true", help="3 epochs x 2 steps on a small data subset; not an accuracy experiment.")
     return parser.parse_args()
 
 
@@ -313,7 +320,7 @@ def checkpoint_sha256(path: Path) -> str:
 
 def train_binary_one_epoch(
     model: BinaryDescriptorModel,
-    criterion: BinaryDescriptorLoss,
+    criterion: BinaryDescriptorLoss | HammingRatioLoss,
     loader: torch.utils.data.DataLoader,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
@@ -355,6 +362,9 @@ def train_binary_one_epoch(
         "neg_dist",
         "positive_tail_loss",
     )
+    ratio = isinstance(criterion, HammingRatioLoss)
+    if ratio:
+        meter_names = ("loss", "binary_loss", "ratio_loss", "pos_dist", "neg_dist", "positive_tail_loss")
     meters = {name: RunningMean() for name in meter_names}
     started = time.time()
     lr = base_lr
@@ -379,40 +389,46 @@ def train_binary_one_epoch(
             set_optimizer_lr(optimizer, lr)
         model.set_quantization_temperature(temperature)
 
-        anchor = batch["anchor"].to(device, non_blocking=True)
-        positive = batch["positive"].to(device, non_blocking=True)
-        point_group = batch["point_group"].to(device, non_blocking=True)
-        finger_group = batch["finger_group"].to(device, non_blocking=True)
-        anchor_xy = batch["anchor_xy"].to(device, non_blocking=True)
-        positive_xy = batch["positive_xy"].to(device, non_blocking=True)
-        anchor_coordinate_frame_group = batch[
-            "anchor_coordinate_frame_group"
-        ].to(device, non_blocking=True)
-        positive_coordinate_frame_group = batch[
-            "positive_coordinate_frame_group"
-        ].to(device, non_blocking=True)
-        if channels_last:
-            anchor = anchor.contiguous(memory_format=torch.channels_last)
-            positive = positive.contiguous(memory_format=torch.channels_last)
-
         optimizer.zero_grad(set_to_none=True)
-        with torch.autocast(
-            device_type=device.type,
-            dtype=amp_dtype,
-            enabled=amp_enabled,
-        ):
-            anchor_features = forward_binary_training_features(model, anchor, teacher)
-            positive_features = forward_binary_training_features(model, positive, teacher)
-        loss, stats = criterion(
-            anchor_features,
-            positive_features,
-            point_group=point_group,
-            finger_group=finger_group,
-            anchor_xy=anchor_xy,
-            positive_xy=positive_xy,
-            anchor_coordinate_frame_group=anchor_coordinate_frame_group,
-            positive_coordinate_frame_group=positive_coordinate_frame_group,
-        )
+        if ratio:
+            loss, stats = descriptor_batch_loss(
+                model, criterion, batch, device, amp_enabled, amp_dtype, channels_last
+            )
+            stats["loss"] = loss.detach()
+        else:
+            anchor = batch["anchor"].to(device, non_blocking=True)
+            positive = batch["positive"].to(device, non_blocking=True)
+            point_group = batch["point_group"].to(device, non_blocking=True)
+            finger_group = batch["finger_group"].to(device, non_blocking=True)
+            anchor_xy = batch["anchor_xy"].to(device, non_blocking=True)
+            positive_xy = batch["positive_xy"].to(device, non_blocking=True)
+            anchor_coordinate_frame_group = batch[
+                "anchor_coordinate_frame_group"
+            ].to(device, non_blocking=True)
+            positive_coordinate_frame_group = batch[
+                "positive_coordinate_frame_group"
+            ].to(device, non_blocking=True)
+            if channels_last:
+                anchor = anchor.contiguous(memory_format=torch.channels_last)
+                positive = positive.contiguous(memory_format=torch.channels_last)
+
+            with torch.autocast(
+                device_type=device.type,
+                dtype=amp_dtype,
+                enabled=amp_enabled,
+            ):
+                anchor_features = forward_binary_training_features(model, anchor, teacher)
+                positive_features = forward_binary_training_features(model, positive, teacher)
+            loss, stats = criterion(
+                anchor_features,
+                positive_features,
+                point_group=point_group,
+                finger_group=finger_group,
+                anchor_xy=anchor_xy,
+                positive_xy=positive_xy,
+                anchor_coordinate_frame_group=anchor_coordinate_frame_group,
+                positive_coordinate_frame_group=positive_coordinate_frame_group,
+            )
         scaler.scale(loss).backward()
         if grad_clip_norm > 0.0:
             scaler.unscale_(optimizer)
@@ -423,7 +439,7 @@ def train_binary_one_epoch(
         scaler.step(optimizer)
         scaler.update()
 
-        batch_size = int(anchor.shape[0])
+        batch_size = int(batch["anchor"].shape[0])
         for name in meter_names:
             if name == "neg_dist":
                 valid = stats["valid_triplets"]
@@ -439,13 +455,17 @@ def train_binary_one_epoch(
 
         if log_interval > 0 and step % log_interval == 0:
             elapsed = max(time.time() - started, 1e-6)
+            details = (
+                f"binary={meters['binary_loss'].value:.4f} ratio={meters['ratio_loss'].value:.4f} "
+                f"pos_hamming={meters['pos_dist'].value:.4f} "
+                if ratio else
+                f"metric={meters['loss_metric'].value:.4f} quant={meters['loss_quantization'].value:.4f} "
+                f"pos_hamming={meters['positive_hamming'].value:.4f} "
+            )
             print(
                 f"epoch={epoch} step={step}/{len(loader)} lr={lr:.6g} "
                 f"temperature={temperature:.4f} loss={meters['loss'].value:.4f} "
-                f"metric={meters['loss_metric'].value:.4f} "
-                f"pos_tail={meters['positive_tail_loss'].value:.4f} "
-                f"quant={meters['loss_quantization'].value:.4f} "
-                f"pos_hamming={meters['positive_hamming'].value:.4f} "
+                f"{details}pos_tail={meters['positive_tail_loss'].value:.4f} "
                 f"samples/s={meters['loss'].count / elapsed:.1f}",
                 flush=True,
             )
@@ -628,8 +648,14 @@ def main() -> None:
     backbone_cfg = config.setdefault("backbone", {})
     data_cfg = config.setdefault("data", {})
     data_cfg["train_augmentation"] = train_augmentation_contract(config)
-    for name, value in BINARY_METRIC_LOSS_DEFAULTS.items():
-        train_cfg.setdefault(name, value)
+    ratio = loss_kind(config) == NATIVE_LOSS_KIND
+    if ratio:
+        if loss_cfg or config.get("teacher", {}).get("enabled", False):
+            raise ValueError("native_ratio_v1 requires disabled teacher and no legacy binary_loss weights.")
+        config.setdefault("teacher", {})["enabled"] = False
+    else:
+        for name, value in BINARY_METRIC_LOSS_DEFAULTS.items():
+            train_cfg.setdefault(name, value)
 
     if args.epochs is not None:
         train_cfg["epochs"] = int(args.epochs)
@@ -659,11 +685,10 @@ def main() -> None:
         config["output_dir"] = str(args.output_dir)
 
     if args.smoke_test:
-        if str(binary_cfg.get("architecture", "")) != "hardnet_direct_binary_v1":
-            raise ValueError("--smoke-test is defined for direct binary configurations only.")
+        direct_smoke = binary_cfg.get("architecture") == "hardnet_direct_binary_v1"
         # 显式小样本自检覆盖head→joint切换，写独立目录，不能混入正式精度实验。
         train_cfg.update(epochs=3, steps_per_epoch=2, batch_size=8,
-                         fingers_per_batch=1, head_warmup_epochs=1, log_interval=1)
+                         fingers_per_batch=1, head_warmup_epochs=int(direct_smoke), log_interval=1)
         data_cfg.update(num_workers=0, persistent_workers=False,
                         max_train_rows=64, max_val_rows=64,
                         max_train_rows_per_finger=None, max_val_rows_per_finger=None)
@@ -708,6 +733,7 @@ def main() -> None:
     config["checkpoint_selection"] = normalize_checkpoint_selection_config(
         config.get("checkpoint_selection")
     )
+    configure_ratio_training(config, native=True)
     configured_validation_fingers = validation_cfg["finger_count"]
     if (
         train_cfg["hard_negative_strategy"] == "different_finger"
@@ -776,7 +802,7 @@ def main() -> None:
         backbone_cfg["checkpoint_sha256"] = checkpoint_sha256(backbone_checkpoint_path)
         teacher_cfg = config.setdefault("teacher", {})
         teacher_enabled = bool(teacher_cfg.setdefault("enabled", True))
-        if not teacher_enabled and float(loss_cfg.get("teacher_similarity_weight", 0.5)) != 0.0:
+        if not ratio and not teacher_enabled and float(loss_cfg.get("teacher_similarity_weight", 0.5)) != 0.0:
             raise ValueError("teacher.enabled=false requires binary_loss.teacher_similarity_weight=0.")
         if teacher_enabled:
             # direct factory复制student权重；原浮点实例独立冻结，不随student漂移。
@@ -787,7 +813,14 @@ def main() -> None:
         raise ValueError("head_warmup_epochs is only supported by direct binary architectures.")
     if channels_last:
         model = model.to(memory_format=torch.channels_last)
-    criterion = BinaryDescriptorLoss.from_config(train_cfg, loss_cfg)
+    if ratio:
+        criterion = HammingRatioLoss(
+            **{key: train_cfg[key] for key in RATIO_DEFAULTS},
+            hard_negative_strategy=train_cfg["hard_negative_strategy"],
+            same_finger_min_coordinate_separation_px=train_cfg["same_finger_min_coordinate_separation_px"],
+        )
+    else:
+        criterion = BinaryDescriptorLoss.from_config(train_cfg, loss_cfg)
     optimizer = build_binary_optimizer(model, optim_cfg)
 
     train_loader = make_loader(
@@ -810,6 +843,7 @@ def main() -> None:
         batch_count=validation_cfg["batch_count"],
         batch_size=validation_cfg["batch_size"],
         seed=validation_cfg["seed"],
+        unique_records=ratio,
     )
     validation_cfg["finger_count"] = validation_plan.finger_count
     if (
@@ -827,6 +861,7 @@ def main() -> None:
         pin_memory=bool(data_cfg.get("pin_memory", False)),
         persistent_workers=bool(data_cfg.get("persistent_workers", True)),
         prefetch_factor=int(data_cfg.get("prefetch_factor", 2)),
+        extra_candidates_per_image=train_cfg["extra_candidates_per_image"] if ratio else 0,
     )
 
     scheduler = str(train_cfg.get("scheduler", "warmup_cosine"))
@@ -898,12 +933,10 @@ def main() -> None:
         f"trainable_params={count_parameters(model)} optimizer={optimizer_name(optimizer)} "
         f"lr={optim_cfg['lr']} batch={batch_size} epochs={epochs} "
         f"steps_per_epoch={steps_per_epoch} temperature={temperature_start}->{temperature_end} "
-        f"metric_margin={criterion.metric_loss.margin} "
-        f"hard_negative_top_k={criterion.metric_loss.hard_negative_top_k} "
-        f"hard_negative_top1_weight={criterion.metric_loss.hard_negative_top1_weight} "
-        f"positive_tail_loss_weight={criterion.metric_loss.positive_tail_loss_weight} "
-        f"positive_tail_targets={criterion.metric_loss.positive_tail_p95_target}/"
-        f"{criterion.metric_loss.positive_tail_p99_target} "
+        f"loss={type(criterion).__name__} metric_margin={train_cfg.get('margin', 0.8)} "
+        f"hard_negative_top_k={train_cfg['hard_negative_top_k']} "
+        f"hard_negative_top1_weight={train_cfg['hard_negative_top1_weight']} "
+        f"positive_tail_loss_weight={train_cfg['positive_tail_loss_weight']} "
         f"validation_fingers={validation_plan.finger_count} "
         f"validation_batches={validation_plan.batch_count} "
         f"validation_batch_size={validation_plan.batch_size} "
@@ -922,9 +955,10 @@ def main() -> None:
         and metrics_path.is_file()
     )
     for epoch in range(start_epoch, epochs + 1):
-        if direct:
+        if direct or ratio:
             # 续训从绝对epoch恢复采样计划，避免重放第1轮的batch索引。
             train_loader.batch_sampler.set_epoch(epoch - 1)
+        if direct:
             stage = "head" if epoch <= head_warmup_epochs else "joint"
             print(f"direct backbone={model.backbone_architecture} stage={stage} epoch={epoch} teacher_fixed={teacher is not None}", flush=True)
         train_metrics, global_step = train_binary_one_epoch(
@@ -951,21 +985,27 @@ def main() -> None:
             teacher=teacher,
             head_warmup_steps=head_warmup_epochs * steps_per_epoch,
         )
-        val_metrics = evaluate_binary_fixed_validation_batches(
-            model=model,
-            loader=validation_loader,
-            plan=validation_plan,
-            device=device,
-            margin=float(validation_cfg.get("margin", 0.2)),
-            hard_negative_strategy=train_cfg["hard_negative_strategy"],
-            hard_negative_top_k=train_cfg["hard_negative_top_k"],
-            same_finger_min_coordinate_separation_px=train_cfg[
-                "same_finger_min_coordinate_separation_px"
-            ],
-            amp_enabled=amp_enabled,
-            amp_dtype=amp_dtype,
-            channels_last=channels_last,
-        )
+        if ratio:
+            val_metrics = evaluate_fixed_validation_batches(
+                model, validation_loader, validation_plan, criterion,
+                device, amp_enabled, amp_dtype, channels_last,
+            )
+        else:
+            val_metrics = evaluate_binary_fixed_validation_batches(
+                model=model,
+                loader=validation_loader,
+                plan=validation_plan,
+                device=device,
+                margin=float(validation_cfg.get("margin", 0.2)),
+                hard_negative_strategy=train_cfg["hard_negative_strategy"],
+                hard_negative_top_k=train_cfg["hard_negative_top_k"],
+                same_finger_min_coordinate_separation_px=train_cfg[
+                    "same_finger_min_coordinate_separation_px"
+                ],
+                amp_enabled=amp_enabled,
+                amp_dtype=amp_dtype,
+                channels_last=channels_last,
+            )
         selection_context = dict(config)
         selection_context["descriptor_metric"] = "hamming"
         selection_metrics = checkpoint_selection_metrics(
@@ -974,7 +1014,9 @@ def main() -> None:
         )
         val_metrics.update(selection_metrics)
         current_selection_score = val_metrics["checkpoint_selection_score"]
-        is_best = current_selection_score >= best_selection_score
+        is_best = current_selection_score > best_selection_score or (
+            not ratio and current_selection_score == best_selection_score
+        )
         if is_best:
             best_selection_score = current_selection_score
         save_binary_checkpoint(
@@ -1022,6 +1064,12 @@ def main() -> None:
         }
         append_metrics(metrics_path, metric_row)
         completed_epoch = True
+        details = (
+            f"ratio_recall={val_metrics['ratio_recall']:.6f} "
+            f"ratio_valid={int(val_metrics['ratio_valid_count'])} "
+            f"tpr@1e-4={val_metrics['tpr_at_fpr_1e_4']:.6f}"
+            if ratio else f"val_bit_balance_error={val_metrics['bit_balance_error']:.6f}"
+        )
         print(
             f"epoch={epoch} train_loss={train_metrics['loss']:.4f} "
             f"val_selection_score={current_selection_score:.6f} "
@@ -1029,7 +1077,7 @@ def main() -> None:
             f"val_eer={val_metrics['eer']:.6f} "
             f"val_valid_anchors={int(val_metrics['valid_anchor_count'])} "
             f"val_skipped_anchors={int(val_metrics['skipped_anchor_count'])} "
-            f"val_bit_balance_error={val_metrics['bit_balance_error']:.6f}",
+            f"{details}",
             flush=True,
         )
         if early_stop_patience > 0 and no_improve_epochs >= early_stop_patience:

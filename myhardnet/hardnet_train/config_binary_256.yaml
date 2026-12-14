@@ -19,13 +19,13 @@ seed: 42
 
 # 二值实验必须与浮点实验分开保存。
 # 相对路径统一相对于本配置文件所在目录 hardnet_train 解析。
-output_dir: ../outputs/models/hardnet_binary_mobile_256float_512bit_fixed_candidate_pool_v3
+output_dir: ../outputs/models/mobile_residual_512bit_native_ratio_v1
 
 data:
   # 二值 student 与浮点 teacher 必须使用相同的 patch/正样本数据契约。
   # 这两个 CSV 与正式浮点配置 config.yaml 保持一致。
-  train_csv: ../outputs/butieping/train_pairs.csv
-  val_csv: ../outputs/butieping/val_pairs.csv
+  train_csv: ../datasets/pair_build/train1/train_pairs.csv
+  val_csv: ../datasets/pair_build/train1/val_pairs.csv
 
   # true：把灰度 patch 映射到训练网络使用的标准化输入范围。
   normalize: true
@@ -69,8 +69,8 @@ data:
 backbone:
   # 必填：已经训练完成的浮点/L2 teacher。
   # 程序会拒绝 binary/Hamming checkpoint，并校验架构和描述子维度。
-  # 默认对应 config.yaml 的 MobileHardNet 256 维浮点训练输出；须先完成浮点训练。
-  checkpoint: ../outputs/models/hardnet_train_mobile_256_fixed_candidate_pool_v3/best.pt
+  # 默认使用已归档的 MobileHardNet 权重，也可通过 --backbone-checkpoint 指定新权重。
+  checkpoint: ../models/hardnet_train_mobile_256_fixed/best.pt
 
   # auto：直接采用 checkpoint 中记录的真实网络架构，避免手工配置不一致。
   architecture: auto
@@ -103,28 +103,6 @@ binary_model:
   # bit 打包到 uint8 时的位序。训练、模板存储和 Hamming runtime 必须一致。
   bitorder: little
 
-binary_loss:
-  # Hamming 排序代理损失权重。训练时使用归一化 {-1,+1} code 的 L2 排序；
-  # 该排序与 Hamming 距离单调一致，是主要判别目标。
-  metric_weight: 1.0
-
-  # 保持 student batch 内两两相似度接近浮点 teacher，降低量化造成的结构破坏。
-  teacher_similarity_weight: 0.50
-
-  # 拉近一对正样本的连续 hash 表示，增强同一点二值码一致性。
-  positive_consistency_weight: 0.10
-
-  # 推动连续 tanh 输出的绝对值接近 1，减少部署时 sign 量化误差。
-  quantization_weight: 0.10
-
-  # 推动每个 bit 在 batch 内接近正负均衡，降低恒 0/恒 1 bit 的概率。
-  balance_weight: 0.02
-
-  # 惩罚 bit 间协方差，减少多个 bit 学到重复方向。
-  decorrelation_weight: 0.02
-
-  # 所有损失权重必须 >= 0，且至少一个权重大于 0。
-
 training:
   # cuda：明确要求 GPU；若 CUDA 不可用会直接失败，不会静默回退 CPU。
   device: cuda
@@ -144,44 +122,25 @@ training:
   # 总训练预算 = epochs × steps_per_epoch。
   epochs: 150
   steps_per_epoch: 1000
-
-  # 每 step 的正样本对数量。hard-negative 距离矩阵近似按 batch_size² 增长；
-  # CUDA OOM 时首先减小此值。
+  # 16 指 × 每指 4 个图像组合 × 每组合约 4 对已标注正样本。
   batch_size: 256
-
-  # 每个训练 batch 尽量包含的手指数；必须 >= 1 且不能超过 batch_size。
-  # 多手指 batch 才能稳定产生 cross-finger negative。
-  fingers_per_batch: 32
-
-  # same_finger_allowed：允许合法同指负样本，同时屏蔽相同 point_group 和近邻点。
-  # different_finger：只允许不同 finger_id 的负样本，要求 batch 中至少两根手指。
+  fingers_per_batch: 16
+  image_pairs_per_finger: 4
+  # Ratio 在每张目标图中额外抽取至多 32 个已标注点，0 表示只用批内点。
+  extra_candidates_per_image: 32
+  # 直接使用模型的 STE 硬码，按归一化 Hamming 训练，无需再次做 Hadamard。
+  loss: native_ratio_v1
   hard_negative_strategy: same_finger_allowed
-
-  # 同指、同一原图坐标系内，候选需满足 max(|dx|, |dy|) >= 16 才可作为负样本。
   same_finger_min_coordinate_separation_px: 16
-
-  # 每个 anchor 从双向合法候选中选择的最难负样本数；候选不足时按实际数量使用。
   hard_negative_top_k: 3
-
-  # 最近的 top-1 难负样本占 60% 权重，其余有效 top-k 候选均分剩余权重。
-  # 显式配置，避免二值训练静默使用 HardNetLoss 的代码默认值。
-  hard_negative_top1_weight: 0.60
-
-  # 二值模型已有 positive_consistency_loss，因此正样本尾部项从浮点训练的 0.10
-  # 降为 0.05，避免两项正样本约束叠加过强。
-  positive_tail_loss_weight: 0.05
-  positive_tail_p95_weight: 0.70
-  positive_tail_p99_weight: 0.30
-
-  # 目标作用于单位化 {-1,+1} code 的 L2 距离。由 d=2*sqrt(hamming_ratio)，
-  # 0.60/0.80 分别约等于 9%/16% 的正样本 bit 差异比例。
-  positive_tail_p95_target: 0.60
-  positive_tail_p99_target: 0.80
-
-  # 二值 metric loss 的 triplet margin。这里作用于归一化 {-1,+1} code 的 L2 距离，
-  # 不是 validation.margin 使用的归一化 Hamming 距离。
-  margin: 0.50
-
+  hard_negative_top1_weight: 0.6
+  margin: 0.08
+  ratio_threshold: 0.90
+  ratio_loss_weight: 0.5
+  # 可选 CVaR。权重为 0 时关闭，启用后取最难 10% 正样本的超限平方均值。
+  positive_tail_loss_weight: 0.0
+  positive_tail_fraction: 0.10
+  positive_tail_target: 0.30
   # 对可训练参数执行全局梯度裁剪；<= 0 时相当于关闭。
   grad_clip_norm: 5.0
 
@@ -204,40 +163,18 @@ training:
   log_interval: 50
 
 validation:
-  # 固定候选池协议：完整合法候选计算 ROC/FPR，动态 top-k 仅计算排序与 loss。
+  # 固定验证批次和同图候选，按硬码 Hamming 计算 Ratio Recall 和 ROC。
   protocol: fixed_candidate_pool_v3
-
-  # 固定验证计划随机种子。修改后验证样本计划会变化，不能直接横向比较旧实验。
   seed: 10042
-
-  # auto 解析为 min(验证集可用手指数, validation.batch_size)。
-  # 显式整数不能超过验证集可用手指数或 batch_size。
+  # auto 最多选 batch_size 根手指。按指轮转，所有入选记录用完后才重新洗牌。
   finger_count: auto
-
-  # 每个 epoch 执行的固定验证 batch 数。image pair 不足时确定性循环使用；
-  # 增大该值主要增加验证耗时和 CPU 指标缓存，不直接增加单批 GPU 峰值。
   batch_count: 256
-
-  # 单个验证 batch 的正样本对数量。至少为 2；影响单批 GPU 峰值。
+  # batch_size=正样本对数
   batch_size: 32
 
-  # 验证 loss 使用归一化 Hamming 距离 [0, 1]，因此独立于 training.margin。
-  margin: 0.10
-
+# 二值 Ratio Recall 与 TPR@FPR≤1e-4 的等权平均，选模和早停共用。
 checkpoint_selection:
-  # 四项总体验证指标的综合 checkpoint 选择策略；分数越高越好。
-  strategy: matching_composite_v1
-
-  # 权重会自动归一化，总和不强制等于 1；所有值必须非负且总和 > 0。
-  weights:
-    # 动态 hard top-k Hamming margin loss，越低越好。
-    loss: 0.30
-    # 完整合法候选池的 val_neg_mean - val_pos_mean，越高越好。
-    distance_gap: 0.20
-    # 完整合法候选池的 FPR@TPR95，越低越好。
-    fpr_at_tpr95: 0.35
-    # 正样本 Hamming 距离 p95，越低越好。
-    pos_p95: 0.15
+  strategy: binary_ratio_v1
 
 optimizer:
   # AdamW 只更新 requires_grad=true 的参数；默认即 residual hash head。

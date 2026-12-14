@@ -20,6 +20,7 @@ DEFAULT_CHECKPOINT_SELECTION = {
 }
 
 
+BINARY_RATIO = "binary_ratio_v1"
 MATCHING_V2 = "matching_composite_v2"
 _SELECTION_WEIGHTS = {
     DEFAULT_CHECKPOINT_SELECTION["strategy"]: DEFAULT_CHECKPOINT_SELECTION["weights"],
@@ -40,10 +41,14 @@ def normalize_checkpoint_selection_config(
 
     raw = value if isinstance(value, Mapping) else {}
     strategy = str(raw.get("strategy", DEFAULT_CHECKPOINT_SELECTION["strategy"])).strip().lower()
+    if strategy == BINARY_RATIO:
+        if "weights" in raw:
+            raise ValueError("binary_ratio_v1 uses a fixed equal-weight mean. Remove weights.")
+        return {"strategy": strategy}
     if strategy not in _SELECTION_WEIGHTS:
         raise ValueError(
             "Unsupported checkpoint_selection.strategy: "
-            f"{strategy!r}. Expected one of {sorted(_SELECTION_WEIGHTS)}."
+            f"{strategy!r}. Expected one of {sorted([*_SELECTION_WEIGHTS, BINARY_RATIO])}."
         )
     defaults = _SELECTION_WEIGHTS[strategy]
     raw_weights = raw.get("weights", {})
@@ -122,6 +127,12 @@ def checkpoint_selection_metrics(
     selection_config = normalize_checkpoint_selection_config(
         config.get("checkpoint_selection") if isinstance(config, Mapping) else None
     )
+    if selection_config["strategy"] == BINARY_RATIO:
+        recall = _finite_metric(validation_metrics, "ratio_recall")
+        tpr = _finite_metric(validation_metrics, "tpr_at_fpr_1e_4")
+        if recall is None or tpr is None or not (0 <= recall <= 1 and 0 <= tpr <= 1):
+            raise ValueError("binary_ratio_v1 requires valid ratio_recall and tpr_at_fpr_1e_4.")
+        return {"checkpoint_selection_score": (recall + tpr) / 2.0}
     weights = selection_config["weights"]
     descriptor_metric = str(
         config.get("descriptor_metric", "l2") if isinstance(config, Mapping) else "l2"

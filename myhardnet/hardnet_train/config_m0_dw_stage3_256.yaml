@@ -3,8 +3,8 @@
 # 在stage2基础上，将features.1、features.2、features.4也替换为depthwise-separable卷积。
 
 seed: 42
-# 按架构和维度生成独立输出目录，避免覆盖其他实验。
-output_dir: auto
+# v2选模分数与旧实验不同，使用独立目录避免覆盖基线结果。
+output_dir: ../outputs/models/hardnet_dw_stage3_256_v2
 
 data:
   train_csv: ../datasets/pair_build/train1/train_pairs.csv
@@ -14,8 +14,8 @@ data:
   # patch 已按关键点方向对齐，因此几何扰动保持轻微，不使用翻转或大角度旋转。
   train_augmentation:
     enabled: true
-    # 50% patch 保持原样，50% 执行下列随机扰动。
-    probability: 0.50
+    # 30% patch 保持原样，70% 执行下列随机扰动。
+    probability: 0.70
     max_rotation_degrees: 5.0
     max_translation_pixels: 1.0
     scale_jitter: 0.03
@@ -51,13 +51,13 @@ training:
   channels_last: true
   cudnn_benchmark: false  #当前批处理输入的关键点数量不固定，每次搜索最优卷积算法花的时间很长。
   allow_tf32: true
-  # 允许长程训练并保留 last.pt 续训；当前固定协议可用于稳定观察过拟合拐点。
+  # 该轻量结构验证指标较晚进入平台，保留较长周期观察收敛。
   epochs: 100
   steps_per_epoch: 1000
   # 单手指点数不足会从已选样本重复采样补齐；整个 batch 仍不足则丢弃。伪负样本由 point_group 屏蔽。
   batch_size: 256
   # fingers_per_batch=1 时，每 batch 只选 1 根手指，全部 256 对来自同一手指的一个两图组合。
-  fingers_per_batch: 30
+  fingers_per_batch: 28
   # Hard negative mining strategy:
   # - same_finger_allowed: allow same-finger negatives, but mask connected point_group.
   # - different_finger: only use negatives from different finger_id values.
@@ -78,9 +78,9 @@ training:
   positive_tail_p99_target: 0.80
   # 保留m0源实验的margin=0.9；调整margin需另开目录做对照。
   margin: 0.9
-  # 长训练先禁用早停；需要时可命令行设置 --early-stop-patience。
-  early_stop_patience: 0
-  early_stop_min_relative_improvement: 0.002
+  # 容许平台期有少量波动，连续20轮未达到相对改善阈值时早停。
+  early_stop_patience: 20
+  early_stop_min_relative_improvement: 0.0005
   scheduler: warmup_cosine
   warmup_epochs: 3
   eta_min: 0.0001
@@ -97,29 +97,26 @@ validation:
   # batch_size=正样本对数
   batch_size: 32
 
-# 匹配导向的综合选择：各指标先转换为 [0, 1] 的“越大越好”分量，
-# 再按以下权重求和：score = sum(normalized_weight_i * component_i)。
-# 非负权重会按总和自动归一化，但权重总和必须大于 0。
+# v2综合选模加入低误报区召回，并用对数尺度避免微小FPR数值淹没差异。
 checkpoint_selection:
-  strategy: matching_composite_v1
+  strategy: matching_composite_v2
   weights:
-    # 完整验证损失（加权 top-k 和正样本尾部项）：1 - clamp(val_loss / (2 + margin), 0, 1)。
-    loss: 0.30
-    # 完整合法候选池均值间隔：clamp((val_neg_mean - val_pos_mean) / 2, 0, 1)。
-    distance_gap: 0.20
-    # 完整合法候选池误接受：1 - clamp(val_fpr_at_tpr95, 0, 1)。
-    fpr_at_tpr95: 0.35
-    # 正样本尾部距离：1 - clamp(val_pos_p95 / 2, 0, 1)。
+    loss: 0.15
+    distance_gap: 0.15
+    # FPR在1e-4及以下满分、1e-2及以上为零，中间按对数尺度归一化。
+    fpr_at_tpr95: 0.25
     pos_p95: 0.15
+    # FPR不高于1e-4时的最高TPR。
+    tpr_at_fpr_1e_4: 0.30
 
 optimizer:
   # 默认使用 SGD + Nesterov。切换为 adamw 时也要显式设置对应学习率，
   # 不会静默改写 lr，确保 resolved_config 能准确记录实验变量。
   name: sgd
-  lr: 0.08
+  lr: 0.06
   momentum: 0.9
   nesterov: true
-  # 仅 Conv/Linear 权重衰减；BatchNorm 参数和所有 bias 固定为 no-decay。
+  # 保持轻量 stage3 当前正则强度，避免加重欠拟合。
   weight_decay: 0.0001
   # 仅 AdamW 使用。
   betas: [0.9, 0.999]

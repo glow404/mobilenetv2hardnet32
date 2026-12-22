@@ -23,41 +23,41 @@ GAPLinearStage1HardNet(
   (features): Sequential(
     (0): Sequential(
       (0): Conv2d(1, 32, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False)
-      (1): BatchNorm2d(32, eps=1e-05, momentum=0.1, affine=True, bias=True, track_running_stats=True)
+      (1): BatchNorm2d(32, eps=1e-05, momentum=0.1, affine=True, track_running_stats=True)
       (2): ReLU(inplace=True)
     )
     (1): Sequential(
       (0): Conv2d(32, 32, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False)
-      (1): BatchNorm2d(32, eps=1e-05, momentum=0.1, affine=True, bias=True, track_running_stats=True)
+      (1): BatchNorm2d(32, eps=1e-05, momentum=0.1, affine=True, track_running_stats=True)
       (2): ReLU(inplace=True)
     )
     (2): Sequential(
       (0): Conv2d(32, 64, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1), bias=False)
-      (1): BatchNorm2d(64, eps=1e-05, momentum=0.1, affine=True, bias=True, track_running_stats=True)
+      (1): BatchNorm2d(64, eps=1e-05, momentum=0.1, affine=True, track_running_stats=True)
       (2): ReLU(inplace=True)
     )
     (3): Sequential(
       (0): Conv2d(64, 64, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False)
-      (1): BatchNorm2d(64, eps=1e-05, momentum=0.1, affine=True, bias=True, track_running_stats=True)
+      (1): BatchNorm2d(64, eps=1e-05, momentum=0.1, affine=True, track_running_stats=True)
       (2): ReLU(inplace=True)
     )
     (4): Sequential(
       (0): Conv2d(64, 128, kernel_size=(3, 3), stride=(2, 2), padding=(1, 1), bias=False)
-      (1): BatchNorm2d(128, eps=1e-05, momentum=0.1, affine=True, bias=True, track_running_stats=True)
+      (1): BatchNorm2d(128, eps=1e-05, momentum=0.1, affine=True, track_running_stats=True)
       (2): ReLU(inplace=True)
     )
     (5): Sequential(
       (0): Conv2d(128, 128, kernel_size=(3, 3), stride=(1, 1), padding=(1, 1), bias=False)
-      (1): BatchNorm2d(128, eps=1e-05, momentum=0.1, affine=True, bias=True, track_running_stats=True)
+      (1): BatchNorm2d(128, eps=1e-05, momentum=0.1, affine=True, track_running_stats=True)
       (2): ReLU(inplace=True)
     )
-    (6): Dropout(p=0.12, inplace=False)
+    (6): Dropout(p=0.2, inplace=False)
     (7): Sequential(
       (0): AdaptiveAvgPool2d(output_size=1)
       (1): Flatten(start_dim=1, end_dim=-1)
       (2): Linear(in_features=128, out_features=256, bias=False)
     )
-    (8): BatchNorm1d(256, eps=1e-05, momentum=0.1, affine=False, bias=False, track_running_stats=True)
+    (8): BatchNorm1d(256, eps=1e-05, momentum=0.1, affine=False, track_running_stats=True)
   )
 )
 ```
@@ -84,7 +84,7 @@ GAPLinearStage1HardNet(
 | 16 | `features.5.0` | Conv2d | `[1,128,8,8]` | `[1,128,8,8]` | 局部空间特征提取；Conv 128→128，kernel=3×3，stride=1×1，dilation=1×1，groups=1 | 147,456 | 147,456 | 9,437,184 | 18,874,368 |
 | 17 | `features.5.1` | BatchNorm2d | `[1,128,8,8]` | `[1,128,8,8]` | 批归一化，稳定特征分布；affine=True | 256 | 256 | — | — |
 | 18 | `features.5.2` | ReLU | `[1,128,8,8]` | `[1,128,8,8]` | ReLU 非线性激活 | 0 | 0 | — | — |
-| 19 | `features.6` | Dropout | `[1,128,8,8]` | `[1,128,8,8]` | 训练时随机失活，p=0.12 | 0 | 0 | — | — |
+| 19 | `features.6` | Dropout | `[1,128,8,8]` | `[1,128,8,8]` | 训练时随机失活，p=0.2 | 0 | 0 | — | — |
 | 20 | `features.7.0` | AdaptiveAvgPool2d | `[1,128,8,8]` | `[1,128,1,1]` | 自适应全局/区域平均池化到 1 | 0 | 0 | — | — |
 | 21 | `features.7.1` | Flatten | `[1,128,1,1]` | `[1,128]` | 从第 1 维开始展平，为 Linear 投影准备二维输入 | 0 | 0 | — | — |
 | 22 | `features.7.2` | Linear | `[1,128]` | `[1,256]` | 全连接特征投影 128→256 | 32,768 | 32,768 | 32,768 | 65,536 |
